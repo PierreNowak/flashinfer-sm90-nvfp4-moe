@@ -56,6 +56,7 @@ import torch
 
 from ..api_logging import flashinfer_api
 from ..jit.sm90_nvfp4_w4a16_moe import (
+    check_sm90_nvfp4_w4a16_max_local_experts,
     check_sm90_nvfp4_w4a16_moe_shape,
     gen_sm90_nvfp4_w4a16_moe_module,
 )
@@ -64,9 +65,9 @@ from ..utils import backend_requirement, supported_compute_capability
 
 #: Bytes of one packed block (256 output rows x 256 reduction columns).
 WEIGHT_BLOCK_BYTES = 35840
-#: Experts one call can address (one bit per warp lane in the kernels).
-MAX_LOCAL_EXPERTS = 32
-#: Top-k slots of the kernels; smaller top-k is padded.
+#: Experts one call can address (tracked in 32-lane warp groups, up to 5 groups).
+MAX_LOCAL_EXPERTS = 160
+#: Maximum top-k slots supported natively by the kernels (``1 <= top_k <= 8``).
 TOPK_SLOTS = 8
 #: Token count one small-batch launch covers.
 DECODE_MAX_TOKENS = 1024
@@ -74,9 +75,9 @@ DECODE_MAX_TOKENS = 1024
 DEFAULT_PREFILL_MIN_TOKENS = 2049
 DEFAULT_PREFILL_CHUNK_TOKENS = 8192
 #: Largest ``prefill_chunk_tokens``. A large-batch launch has up to
-#: chunk_tokens / 32 + 32 tiles of 256 rows; its per-tile counters hold 1024
-#: (``pf::kMaxChunkTokens`` in prefill.cuh).
-MAX_PREFILL_CHUNK_TOKENS = 31744
+#: chunk_tokens / 32 + NE tiles of 256 rows; its per-tile counters hold 1024
+#: (``pf::kMaxChunkTokens = 32 * (1024 - NE)`` in prefill.cuh; 27648 at NE=160).
+MAX_PREFILL_CHUNK_TOKENS = 27648
 
 # Automatic kernel choice (measured on H200 over 16 shapes, uniform and skewed
 # routing): the large-batch kernel is faster once each expert receives about 64
@@ -357,6 +358,7 @@ def prepare_sm90_nvfp4_w4a16_weights(
     w2_fp4: torch.Tensor,
     w2_block_scale: torch.Tensor,
     w2_global_scale: torch.Tensor,
+    global_scale_is_divisor: bool = False,
 ) -> Sm90Nvfp4W4A16Weights:
     r"""Repack NVFP4 expert weights for :func:`sm90_nvfp4_w4a16_moe`.
 
@@ -427,6 +429,9 @@ def prepare_sm90_nvfp4_w4a16_weights(
     if gs13.shape[1] != 2 or w2_global_scale.numel() != E:
         raise ValueError("w13_global_scale must be [E] or [E, 2], w2_global_scale [E]")
     gs2 = w2_global_scale.float().reshape(E)
+    if global_scale_is_divisor:
+        gs13 = 1.0 / gs13
+        gs2 = 1.0 / gs2
     dev = w13_fp4.device
     w13 = torch.empty(
         (E, H // 256, 2 * I // 256, WEIGHT_BLOCK_BYTES), dtype=torch.uint8, device=dev
@@ -455,6 +460,46 @@ def prepare_sm90_nvfp4_w4a16_weights(
             "least 2. Block scales below that: " + "; ".join(bad[:8])
         )
     return Sm90Nvfp4W4A16Weights(w13, gs13_out.contiguous(), w2, gs2_out)
+
+
+@torch.no_grad()
+def can_pack_losslessly(
+    w13_block_scale: torch.Tensor, w2_block_scale: torch.Tensor
+) -> bool:
+    """Return True iff every block scale in ``w13_block_scale`` and ``w2_block_scale``
+    fits the 6-bit E4M3 packed scale representation after power-of-two shifting.
+
+    Accepts either single-expert 2D tensors (``[2 * I, H / 16]``, ``[H, I / 16]``)
+    or batched 3D tensors (``[E, 2 * I, H / 16]``, ``[E, H, I / 16]``).
+    """
+    s13 = _as_scale_bytes(w13_block_scale, "w13_block_scale")
+    s2 = _as_scale_bytes(w2_block_scale, "w2_block_scale")
+    if s13.dim() == 2 and s2.dim() == 2:
+        try:
+            _, _, n13 = _normalize_scales(s13.contiguous(), 2)
+            _, _, n2 = _normalize_scales(s2.contiguous(), 1)
+        except ValueError:
+            return False
+        return n13 == 0 and n2 == 0
+    if s13.dim() == 3 and s2.dim() == 3:
+        if s13.shape[0] != s2.shape[0]:
+            raise ValueError(
+                f"w13_block_scale and w2_block_scale expert counts differ: "
+                f"{s13.shape[0]} vs {s2.shape[0]}"
+            )
+        for e in range(s13.shape[0]):
+            try:
+                _, _, n13 = _normalize_scales(s13[e].contiguous(), 2)
+                _, _, n2 = _normalize_scales(s2[e].contiguous(), 1)
+            except ValueError:
+                return False
+            if n13 or n2:
+                return False
+        return True
+    raise ValueError(
+        "w13_block_scale and w2_block_scale must both be 2D ([rows, cols / 16]) "
+        "or both be 3D ([E, rows, cols / 16])"
+    )
 
 
 @flashinfer_api
@@ -498,10 +543,39 @@ def dequantize_sm90_nvfp4_w4a16_weights(
 # ---------------------------------------------------------------------------
 
 
+def _resolve_max_local_experts(
+    num_experts: Optional[int],
+    max_local_experts: Optional[int] = None,
+) -> int:
+    """Resolve the compiled ``FI_W4A16_MAX_LOCAL_EXPERTS`` bucket (multiple of 32 in [32, 160])."""
+    if max_local_experts is not None:
+        check_sm90_nvfp4_w4a16_max_local_experts(max_local_experts)
+        if num_experts is not None and not 1 <= num_experts <= max_local_experts:
+            raise ValueError(
+                f"num_experts must be in [1, {max_local_experts}], got {num_experts}"
+            )
+        return max_local_experts
+    if num_experts is None:
+        return 32
+    if not 1 <= num_experts <= MAX_LOCAL_EXPERTS:
+        raise ValueError(
+            f"at most {MAX_LOCAL_EXPERTS} experts per call, got {num_experts}"
+        )
+    return ((num_experts + 31) // 32) * 32
+
+
 @functools.cache
-def _get_module(hidden_size: int, intermediate_size: int, post_norm: bool):
+def _get_module(
+    hidden_size: int,
+    intermediate_size: int,
+    post_norm: bool,
+    max_local_experts: int = 32,
+):
     return gen_sm90_nvfp4_w4a16_moe_module(
-        hidden_size, intermediate_size, post_norm
+        hidden_size,
+        intermediate_size,
+        post_norm,
+        max_local_experts=max_local_experts,
     ).build_and_load()
 
 
@@ -536,16 +610,25 @@ class Sm90Nvfp4W4A16MoEWorkspace:
         hidden_size: int,
         intermediate_size: int,
         post_norm: bool = False,
+        max_local_experts: Optional[int] = None,
     ):
         self.device = torch.device(device)
         if self.device.index is None:
             self.device = torch.device("cuda", torch.cuda.current_device())
         self.hidden_size = hidden_size
         self.intermediate_size = intermediate_size
+        self.max_local_experts = _resolve_max_local_experts(
+            None, max_local_experts=max_local_experts
+        )
         # the buffer layout does not depend on post_norm; it only picks the module
         # (of the calls this workspace serves) that answers the size queries
         self._post_norm = post_norm
-        module = _get_module(hidden_size, intermediate_size, post_norm)
+        module = _get_module(
+            hidden_size,
+            intermediate_size,
+            post_norm,
+            max_local_experts=self.max_local_experts,
+        )
         self.decode_counters = torch.zeros(
             module.decode_counter_words(), dtype=torch.int32, device=self.device
         )
@@ -554,20 +637,22 @@ class Sm90Nvfp4W4A16MoEWorkspace:
             dtype=torch.uint8,
             device=self.device,
         )
+        self.dummy_nw = torch.empty(4, dtype=torch.float32, device=self.device)
+        self.dummy_bf16 = torch.empty(4, dtype=torch.bfloat16, device=self.device)
         self.prefill_chunk_tokens = 0
         self.xt: Optional[torch.Tensor] = None
         self.h: Optional[torch.Tensor] = None
+        self.row_tw: Optional[torch.Tensor] = None
         self.maps: Optional[torch.Tensor] = None
         self.prefill_counters: Optional[torch.Tensor] = None
         # set when a CUDA graph captured the large-batch kernel with the current buffers
         self._prefill_captured = False
         # superseded buffers that captured graphs may still read and write
-        self._retired_prefill: List[Tuple[torch.Tensor, ...]] = []
+        self._retired_prefill: List[Tuple[Optional[torch.Tensor], ...]] = []
 
     def reserve_prefill(self, chunk_tokens: int = DEFAULT_PREFILL_CHUNK_TOKENS) -> None:
-        """Allocate the large-batch buffers for chunks of ``chunk_tokens`` tokens
-        (``(8 * chunk_tokens + 1152) * (hidden + intermediate) * 2`` bytes), a
-        multiple of 128 up to ``MAX_PREFILL_CHUNK_TOKENS``.
+        """Allocate the large-batch buffers for chunks of ``chunk_tokens`` tokens,
+        a multiple of 128 up to ``MAX_PREFILL_CHUNK_TOKENS``.
 
         Only grows: a smaller ``chunk_tokens`` keeps the current buffers. When a
         CUDA graph has captured the large-batch kernel with the current buffers,
@@ -580,13 +665,19 @@ class Sm90Nvfp4W4A16MoEWorkspace:
             raise RuntimeError(
                 "reserve the prefill workspace before CUDA graph capture"
             )
-        module = _get_module(self.hidden_size, self.intermediate_size, self._post_norm)
+        module = _get_module(
+            self.hidden_size,
+            self.intermediate_size,
+            self._post_norm,
+            max_local_experts=self.max_local_experts,
+        )
         slots = module.prefill_slots(chunk_tokens)
         kw = dict(dtype=torch.bfloat16, device=self.device)
         # build the new reservation completely before replacing the current one, so a
         # failed allocation leaves the workspace as it was
         xt = torch.empty((slots, self.hidden_size), **kw)
         h = torch.empty((slots, self.intermediate_size), **kw)
+        row_tw = torch.zeros((slots,), dtype=torch.float32, device=self.device)
         maps = torch.empty(
             module.prefill_map_bytes(), dtype=torch.uint8, device=self.device
         )
@@ -596,14 +687,20 @@ class Sm90Nvfp4W4A16MoEWorkspace:
         module.prefill_init(xt, h, maps)
         if self._prefill_captured:
             self._retired_prefill.append(
-                (self.xt, self.h, self.maps, self.prefill_counters)
+                (self.xt, self.h, self.row_tw, self.maps, self.prefill_counters)
             )
             self._prefill_captured = False
-        self.xt, self.h, self.maps, self.prefill_counters = xt, h, maps, counters
+        self.xt, self.h, self.row_tw, self.maps, self.prefill_counters = (
+            xt,
+            h,
+            row_tw,
+            maps,
+            counters,
+        )
         self.prefill_chunk_tokens = chunk_tokens
 
 
-_DEFAULT_WORKSPACES: Dict[Tuple[int, int, int], Sm90Nvfp4W4A16MoEWorkspace] = {}
+_DEFAULT_WORKSPACES: Dict[Tuple[int, int, int, int], Sm90Nvfp4W4A16MoEWorkspace] = {}
 
 
 @flashinfer_api
@@ -612,9 +709,11 @@ def get_sm90_nvfp4_w4a16_moe_workspace(
     hidden_size: int,
     intermediate_size: int,
     post_norm: bool = False,
+    max_local_experts: Optional[int] = None,
 ) -> Sm90Nvfp4W4A16MoEWorkspace:
-    """The default workspace of a device and shape (shared by every call that
-    passes no ``workspace``; see :class:`Sm90Nvfp4W4A16MoEWorkspace`).
+    """The default workspace of a device, shape, and expert-count specialization
+    (shared by every call that passes no ``workspace``; see
+    :class:`Sm90Nvfp4W4A16MoEWorkspace`).
 
     Parameters
     ----------
@@ -627,6 +726,9 @@ def get_sm90_nvfp4_w4a16_moe_workspace(
     post_norm : bool
         Whether the calls use ``post_norm_weight``. Selects the module that
         answers the workspace size queries; the buffers are the same either way.
+    max_local_experts : Optional[int]
+        Compiled local-expert specialization (multiple of 32 in ``[32, 160]``).
+        Defaults to ``32``.
 
     Returns
     -------
@@ -635,7 +737,8 @@ def get_sm90_nvfp4_w4a16_moe_workspace(
     """
     device = torch.device(device)
     index = device.index if device.index is not None else torch.cuda.current_device()
-    key = (index, hidden_size, intermediate_size)
+    me = _resolve_max_local_experts(None, max_local_experts=max_local_experts)
+    key = (index, hidden_size, intermediate_size, me)
     ws = _DEFAULT_WORKSPACES.get(key)
     if ws is None:
         if torch.cuda.is_current_stream_capturing():
@@ -644,7 +747,11 @@ def get_sm90_nvfp4_w4a16_moe_workspace(
                 "(one eager call, or get_sm90_nvfp4_w4a16_moe_workspace)"
             )
         ws = Sm90Nvfp4W4A16MoEWorkspace(
-            torch.device("cuda", index), hidden_size, intermediate_size, post_norm
+            torch.device("cuda", index),
+            hidden_size,
+            intermediate_size,
+            post_norm,
+            max_local_experts=me,
         )
         _DEFAULT_WORKSPACES[key] = ws
     return ws
@@ -652,9 +759,18 @@ def get_sm90_nvfp4_w4a16_moe_workspace(
 
 @functools.lru_cache(maxsize=None)
 def _decode_buffer_bytes(
-    hidden_size: int, intermediate_size: int, post_norm: bool, num_tokens: int
+    hidden_size: int,
+    intermediate_size: int,
+    post_norm: bool,
+    num_tokens: int,
+    max_local_experts: int = 32,
 ) -> int:
-    module = _get_module(hidden_size, intermediate_size, post_norm)
+    module = _get_module(
+        hidden_size,
+        intermediate_size,
+        post_norm,
+        max_local_experts=max_local_experts,
+    )
     return module.decode_buffer_bytes(num_tokens)
 
 
@@ -711,17 +827,17 @@ def sm90_nvfp4_w4a16_moe_prefill_min_tokens(
 def _routing_inputs(
     topk_ids: torch.Tensor, topk_weights: torch.Tensor
 ) -> Tuple[torch.Tensor, torch.Tensor]:
-    """``[M, k]`` routing -> int32 / float32 ``[M, 8]`` (no copy for int32 / float32 k = 8)."""
-    M, k = topk_ids.shape
+    """``[M, k]`` routing -> contiguous int32 / float32 ``[M, k]`` (native ``1 <= k <= 8``)."""
     ids, w = topk_ids, topk_weights
     if ids.dtype != torch.int32:
         # narrowing wraps (2**32 -> 0): clamp first so ids outside [0, E) stay outside
-        ids = ids.clamp(-1, MAX_LOCAL_EXPERTS)
-    if k < TOPK_SLOTS:
-        ids = torch.nn.functional.pad(ids, (0, TOPK_SLOTS - k), value=-1)
-        w = torch.nn.functional.pad(w, (0, TOPK_SLOTS - k), value=0.0)
-    ids = ids.to(torch.int32).contiguous()
-    w = w.to(torch.float32).contiguous()
+        ids = ids.clamp(-1, MAX_LOCAL_EXPERTS).to(torch.int32)
+    if not ids.is_contiguous():
+        ids = ids.contiguous()
+    if w.dtype != torch.float32:
+        w = w.to(torch.float32)
+    if not w.is_contiguous():
+        w = w.contiguous()
     return ids, w
 
 
@@ -741,6 +857,8 @@ def _check_sm90_nvfp4_w4a16_moe(
     enable_pdl: bool = True,
     prefill_min_tokens: Optional[int] = None,
     prefill_chunk_tokens: int = DEFAULT_PREFILL_CHUNK_TOKENS,
+    residual: Optional[torch.Tensor] = None,
+    out_accumulated: bool = False,
 ) -> bool:
     if not hidden_states.is_cuda:
         raise ValueError("hidden_states must be a CUDA tensor")
@@ -799,6 +917,10 @@ def _check_sm90_nvfp4_w4a16_moe(
         raise ValueError(
             "out must be a contiguous bfloat16 [num_tokens, hidden] tensor"
         )
+    if residual is not None and (
+        tuple(residual.shape) != (M, H) or residual.dtype != torch.bfloat16
+    ):
+        raise ValueError("residual must be a bfloat16 [num_tokens, hidden] tensor")
     tensors = [
         hidden_states,
         topk_ids,
@@ -808,15 +930,20 @@ def _check_sm90_nvfp4_w4a16_moe(
         w2,
         w2_global_scale,
     ]
-    tensors += [t for t in (post_norm_weight, out) if t is not None]
+    tensors += [t for t in (post_norm_weight, out, residual) if t is not None]
     if any(t.device != hidden_states.device for t in tensors):
         raise ValueError("all tensors must be on the same device")
     _check_chunk_tokens(prefill_chunk_tokens, "prefill_chunk_tokens")
-    if workspace is not None and (
-        workspace.hidden_size,
-        workspace.intermediate_size,
-    ) != (H, I):
-        raise ValueError("workspace was created for another hidden / intermediate size")
+    if workspace is not None:
+        if (workspace.hidden_size, workspace.intermediate_size) != (H, I):
+            raise ValueError(
+                "workspace was created for another hidden / intermediate size"
+            )
+        if E > workspace.max_local_experts:
+            raise ValueError(
+                f"workspace was created for at most {workspace.max_local_experts} "
+                f"local experts, got {E}"
+            )
     return True
 
 
@@ -837,28 +964,32 @@ def sm90_nvfp4_w4a16_moe(
     enable_pdl: bool = True,
     prefill_min_tokens: Optional[int] = None,
     prefill_chunk_tokens: int = DEFAULT_PREFILL_CHUNK_TOKENS,
+    residual: Optional[torch.Tensor] = None,
+    out_accumulated: bool = False,
 ) -> torch.Tensor:
     r"""Fused MoE with NVFP4 expert weights and BF16 activations on SM90.
 
     Computes ``out[t] = sum_j w[t, j] * post(y[t, j])`` with
     ``y[t, j] = W2_e (silu(W1_e x[t]) * (W3_e x[t]))`` for ``e = topk_ids[t, j]``
-    (gate ``W1``, up ``W3``, down ``W2``). FP32 accumulation; the SwiGLU output
-    is rounded to BF16 once before the down projection.
+    (gate ``W1``, up ``W3``, down ``W2``), optionally fused with a BF16
+    ``residual`` / pre-accumulated ``out`` tensor. FP32 accumulation; the SwiGLU
+    output is rounded to BF16 once before the down projection.
 
     Parameters
     ----------
     hidden_states : torch.Tensor
         ``[num_tokens, hidden]`` bfloat16, contiguous.
     topk_ids : torch.Tensor
-        ``[num_tokens, top_k]`` int32 or int64, ``top_k <= 8``: expert ids local
-        to ``w13`` / ``w2``. Ids outside ``[0, E)`` (for example the experts of
-        other ranks under expert parallelism, or -1) contribute nothing. An id
-        may repeat within a token; each of its routes counts with its own weight.
+        ``[num_tokens, top_k]`` int32 or int64, ``1 <= top_k <= 8``: expert ids
+        local to ``w13`` / ``w2``. Ids outside ``[0, E)`` (for example the
+        experts of other ranks under expert parallelism, or -1) contribute
+        nothing. An id may repeat within a token; each of its routes counts with
+        its own weight.
     topk_weights : torch.Tensor
         ``[num_tokens, top_k]`` routing weights (any float dtype; used as FP32).
     w13, w13_global_scale, w2, w2_global_scale : torch.Tensor
         Packed weights from :func:`prepare_sm90_nvfp4_w4a16_weights` (the fields
-        of :class:`Sm90Nvfp4W4A16Weights`), at most 32 experts.
+        of :class:`Sm90Nvfp4W4A16Weights`), at most 160 experts.
     post_norm_weight : Optional[torch.Tensor]
         ``[hidden]`` float32 (other dtypes are cast on every call; convert
         once at load time to avoid that). When given, each expert output is
@@ -871,8 +1002,9 @@ def sm90_nvfp4_w4a16_moe(
     out : Optional[torch.Tensor]
         ``[num_tokens, hidden]`` bfloat16 output buffer.
     workspace : Optional[Sm90Nvfp4W4A16MoEWorkspace]
-        Persistent state; defaults to one shared workspace per device and shape.
-        Calls that can run concurrently need separate workspaces.
+        Persistent state; defaults to one shared workspace per device, shape,
+        and local-expert specialization. Calls that can run concurrently need
+        separate workspaces.
     enable_pdl : bool
         Programmatic dependent launch for the short launches.
     prefill_min_tokens : Optional[int]
@@ -887,7 +1019,15 @@ def sm90_nvfp4_w4a16_moe(
         capture the large-batch kernel).
     prefill_chunk_tokens : int
         Tokens per large-batch launch (sizes the prefill workspace): a multiple
-        of 128, at most ``MAX_PREFILL_CHUNK_TOKENS`` (31744).
+        of 128, at most ``MAX_PREFILL_CHUNK_TOKENS`` (27648).
+    residual : Optional[torch.Tensor]
+        Optional ``[num_tokens, hidden]`` bfloat16 tensor added to the MoE
+        output (fused into the decode epilogue and prefill TMA-reduce path when
+        ``post_norm_weight is None``).
+    out_accumulated : bool
+        When ``True`` and ``out`` is provided, treat ``out`` as already
+        pre-seeded (e.g., with a shared-expert output) and accumulate the routed
+        MoE result into ``out`` in place.
 
     Returns
     -------
@@ -898,39 +1038,31 @@ def sm90_nvfp4_w4a16_moe(
     -----
     Supported: SM90 (sm_90a) only; hidden size a multiple of 512 in
     ``[1024, 8192]``; intermediate size a multiple of 256 in ``[512, 8192]``;
-    up to 32 local experts per call; top-k up to 8; SwiGLU activation (gate and
-    up may have different global scales). Not supported: other activations,
-    biases, weight-only scales other than NVFP4 (16-element E4M3 blocks),
-    activation quantization. Every call with up to 1024 tokens, and every
-    large-batch call, is a fixed sequence of launches whose buffers are taken
-    from the PyTorch allocator, so it can be captured in a CUDA graph once the
-    workspace exists.
-
-    Memory: besides the workspace, every large-batch call allocates the
-    per-route down rows ``[8, num_tokens, hidden]`` BF16 (``16 * num_tokens *
-    hidden`` bytes, about 1 GiB at 16384 tokens and hidden 4096) and routing
-    buffers of about 1 KiB per token. They are sized by the whole call, not by
-    ``prefill_chunk_tokens``; split very large batches to bound them.
-
-    Reproducibility: each kernel is deterministic (the same inputs give the
-    same bits), but outputs are not batch-invariant. The two kernels round the
-    down projection differently (the large-batch kernel stores every route's
-    down row in BF16 before the top-k sum, the small-batch kernel keeps the
-    rows of K-split tiles in FP32), so the switch at ``prefill_min_tokens``
-    changes the result bits, and which tiles the small-batch kernel splits
-    also depends on the batch. A token's output can therefore differ in the
-    last bits between batches of different sizes or composition; pass a fixed
-    ``prefill_min_tokens`` to at least keep one kernel.
+    up to 160 local experts per call; native top-k in ``[1, 8]``; SwiGLU
+    activation (gate and up may have different global scales). Not supported:
+    other activations, biases, weight-only scales other than NVFP4 (16-element
+    E4M3 blocks), activation quantization. Every call with up to 1024 tokens,
+    and every large-batch call, is a fixed sequence of launches whose buffers
+    are taken from the PyTorch allocator, so it can be captured in a CUDA graph
+    once the workspace exists.
     """
     H, I, E = hidden_states.shape[1], w13.shape[2] * 128, w13.shape[0]
     M = hidden_states.shape[0]
     device = hidden_states.device
     post_norm = post_norm_weight is not None
-    module = _get_module(H, I, post_norm)
+    max_local_experts = (
+        workspace.max_local_experts
+        if workspace is not None
+        else _resolve_max_local_experts(E)
+    )
+    module = _get_module(H, I, post_norm, max_local_experts=max_local_experts)
     if workspace is None:
-        workspace = get_sm90_nvfp4_w4a16_moe_workspace(device, H, I, post_norm)
+        workspace = get_sm90_nvfp4_w4a16_moe_workspace(
+            device, H, I, post_norm, max_local_experts=max_local_experts
+        )
     if out is None:
         out = torch.empty((M, H), dtype=torch.bfloat16, device=device)
+        out_accumulated = False
     if M == 0:
         return out
     x = hidden_states.contiguous()
@@ -938,7 +1070,7 @@ def sm90_nvfp4_w4a16_moe(
     nw = (
         post_norm_weight.to(torch.float32).contiguous()
         if post_norm
-        else torch.empty(4, dtype=torch.float32, device=device)
+        else workspace.dummy_nw
     )
     gs_gate, gs_up = w13_global_scale[0], w13_global_scale[1]
     eps = float(post_norm_eps)
@@ -956,33 +1088,99 @@ def sm90_nvfp4_w4a16_moe(
         use_prefill = False  # its buffers cannot be allocated during capture
     if use_prefill:
         workspace.reserve_prefill(prefill_chunk_tokens)
-        recv = torch.empty((TOPK_SLOTS, M, H), dtype=torch.bfloat16, device=device)
         # a route list of up to 8 * M entries per expert (ids may repeat within a
         # token), then the rank of every route
         rev = torch.empty(
-            ((MAX_LOCAL_EXPERTS + 1) * TOPK_SLOTS * M,),
+            ((max_local_experts + 1) * TOPK_SLOTS * M,),
             dtype=torch.int32,
             device=device,
         )
-        ucnt = torch.empty((((M + 127) // 128) * 64,), dtype=torch.int32, device=device)
+        ucnt = torch.empty(
+            (((M + 127) // 128) * (max_local_experts + 32),),
+            dtype=torch.int32,
+            device=device,
+        )
         if torch.cuda.is_current_stream_capturing():
             workspace._prefill_captured = True
+        if not post_norm:
+            if out_accumulated:
+                init_mode = 2
+                res_arg = workspace.dummy_bf16
+                extra_residual = (
+                    residual
+                    if (residual is not None and residual.data_ptr() != out.data_ptr())
+                    else None
+                )
+            elif residual is not None:
+                if residual.data_ptr() == out.data_ptr():
+                    init_mode = 2
+                    res_arg = workspace.dummy_bf16
+                else:
+                    init_mode = 1
+                    res_arg = residual.contiguous()
+                extra_residual = None
+            else:
+                init_mode = 0
+                res_arg = workspace.dummy_bf16
+                extra_residual = None
+            module.prefill_run_tma_reduce(
+                x, ids, w, w13, gs_gate, gs_up, w2, w2_global_scale, nw, out,
+                res_arg, workspace.row_tw, workspace.xt, workspace.maps, rev,
+                ucnt, workspace.prefill_counters, E, workspace.prefill_chunk_tokens,
+                eps, enable_pdl, init_mode,
+            )  # fmt: skip
+            if extra_residual is not None:
+                out.add_(extra_residual)
+            return out
+        recv = torch.empty((TOPK_SLOTS, M, H), dtype=torch.bfloat16, device=device)
+        run_out = torch.empty_like(out) if out_accumulated else out
         module.prefill_run(
-            x, ids, w, w13, gs_gate, gs_up, w2, w2_global_scale, nw, out, recv,
+            x, ids, w, w13, gs_gate, gs_up, w2, w2_global_scale, nw, run_out, recv,
             workspace.xt, workspace.maps, rev, ucnt, workspace.prefill_counters,
             E, workspace.prefill_chunk_tokens, eps, enable_pdl,
         )  # fmt: skip
+        if out_accumulated:
+            out.add_(run_out)
+        if residual is not None and (
+            not out_accumulated or residual.data_ptr() != out.data_ptr()
+        ):
+            out.add_(residual)
         return out
+
+    if out_accumulated:
+        res_for_decode: Optional[torch.Tensor] = out
+        extra_residual = (
+            residual
+            if (residual is not None and residual.data_ptr() != out.data_ptr())
+            else None
+        )
+    elif residual is not None:
+        res_for_decode = residual.contiguous()
+        extra_residual = None
+    else:
+        res_for_decode = None
+        extra_residual = None
 
     for s in range(0, M, DECODE_MAX_TOKENS):
         e_ = min(M, s + DECODE_MAX_TOKENS)
         n = e_ - s
         buf = torch.empty(
-            _decode_buffer_bytes(H, I, post_norm, n), dtype=torch.uint8, device=device
+            _decode_buffer_bytes(H, I, post_norm, n, max_local_experts),
+            dtype=torch.uint8,
+            device=device,
         )
-        module.decode_run(
-            x[s:e_], ids[s:e_], w[s:e_], w13, gs_gate, gs_up, w2, w2_global_scale, nw,
-            out[s:e_], buf, workspace.decode_counters, workspace.decode_scratch,
-            E, eps, enable_pdl,
-        )  # fmt: skip
+        if res_for_decode is not None:
+            module.decode_run_residual(
+                x[s:e_], ids[s:e_], w[s:e_], w13, gs_gate, gs_up, w2, w2_global_scale,
+                nw, out[s:e_], res_for_decode[s:e_], buf, workspace.decode_counters,
+                workspace.decode_scratch, E, eps, enable_pdl,
+            )  # fmt: skip
+        else:
+            module.decode_run(
+                x[s:e_], ids[s:e_], w[s:e_], w13, gs_gate, gs_up, w2, w2_global_scale,
+                nw, out[s:e_], buf, workspace.decode_counters, workspace.decode_scratch,
+                E, eps, enable_pdl,
+            )  # fmt: skip
+    if extra_residual is not None:
+        out.add_(extra_residual)
     return out

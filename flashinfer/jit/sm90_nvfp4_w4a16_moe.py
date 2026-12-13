@@ -33,6 +33,7 @@ _SOURCES = (
 )
 # wgmma.m64nNk16 widths the kernels use: 24..128 (decode), 32..256 and 240 (prefill)
 _WGMMA_RS_WIDTHS = tuple(range(24, 264, 8))
+MAX_LOCAL_EXPERTS = 160
 
 
 def check_sm90_nvfp4_w4a16_moe_shape(hidden_size: int, intermediate_size: int) -> None:
@@ -48,11 +49,29 @@ def check_sm90_nvfp4_w4a16_moe_shape(hidden_size: int, intermediate_size: int) -
         )
 
 
+def check_sm90_nvfp4_w4a16_max_local_experts(max_local_experts: int) -> None:
+    """Raise ``ValueError`` for unsupported ``max_local_experts`` specializations."""
+    if (
+        max_local_experts % 32 != 0
+        or not 32 <= max_local_experts <= MAX_LOCAL_EXPERTS
+    ):
+        raise ValueError(
+            f"max_local_experts must be a multiple of 32 in [32, {MAX_LOCAL_EXPERTS}], "
+            f"got {max_local_experts}"
+        )
+
+
 def get_sm90_nvfp4_w4a16_moe_uri(
-    hidden_size: int, intermediate_size: int, post_norm: bool
+    hidden_size: int,
+    intermediate_size: int,
+    post_norm: bool,
+    max_local_experts: int = 32,
 ) -> str:
+    check_sm90_nvfp4_w4a16_max_local_experts(max_local_experts)
+    suffix = "" if max_local_experts == 32 else f"_e{max_local_experts}"
     return (
-        f"sm90_nvfp4_w4a16_moe_h{hidden_size}_i{intermediate_size}_pn{int(post_norm)}"
+        f"sm90_nvfp4_w4a16_moe_h{hidden_size}_i{intermediate_size}"
+        f"_pn{int(post_norm)}{suffix}"
     )
 
 
@@ -92,11 +111,20 @@ def _config_source(hidden_size: int, intermediate_size: int, post_norm: bool) ->
 
 
 def gen_sm90_nvfp4_w4a16_moe_module(
-    hidden_size: int, intermediate_size: int, post_norm: bool
+    hidden_size: int,
+    intermediate_size: int,
+    post_norm: bool,
+    max_local_experts: int = 32,
 ) -> JitSpec:
     """JIT spec of the SM90 NVFP4 W4A16 MoE kernels for one problem shape (sm_90a only)."""
     check_sm90_nvfp4_w4a16_moe_shape(hidden_size, intermediate_size)
-    uri = get_sm90_nvfp4_w4a16_moe_uri(hidden_size, intermediate_size, post_norm)
+    check_sm90_nvfp4_w4a16_max_local_experts(max_local_experts)
+    uri = get_sm90_nvfp4_w4a16_moe_uri(
+        hidden_size,
+        intermediate_size,
+        post_norm,
+        max_local_experts=max_local_experts,
+    )
     gen_directory = jit_env.FLASHINFER_GEN_SRC_DIR / uri
     os.makedirs(gen_directory, exist_ok=True)
     write_if_different(
@@ -108,10 +136,17 @@ def gen_sm90_nvfp4_w4a16_moe_module(
         dest = gen_directory / fname
         write_if_different(dest, (jit_env.FLASHINFER_CSRC_DIR / fname).read_text())
         sources.append(dest)
+    extra_cuda_cflags = list(sm90a_nvcc_flags) + [
+        "-DFI_W4A16_DECODE_FAST=1",
+        "-DFI_W4A16_PREFILL_FAST=1",
+        "-DFI_W4A16_USE_V2_LAYOUT=1",
+        "-DFI_W4A16_PREFILL_TMA_REDUCE=1",
+        f"-DFI_W4A16_MAX_LOCAL_EXPERTS={max_local_experts}",
+    ]
     return gen_jit_spec(
         uri,
         sources,
-        extra_cuda_cflags=sm90a_nvcc_flags,
+        extra_cuda_cflags=extra_cuda_cflags,
         extra_ldflags=["-lcuda"],
         # the kernels use explicit approximate instructions where intended; keep
         # the remaining float arithmetic IEEE (division, rsqrt) as validated
