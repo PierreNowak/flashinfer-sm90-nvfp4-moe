@@ -49,22 +49,31 @@ namespace pf {
 #define DEVI FI_W4A16_DEVI
 #define AS FI_W4A16_AS
 
+#ifndef FI_W4A16_USE_V2_LAYOUT
+#define FI_W4A16_USE_V2_LAYOUT 1
+#endif
+constexpr bool kTmaReduceFlag = (FI_W4A16_PREFILL_TMA_REDUCE != 0);
+
 constexpr int NL = kMaxLocalExperts, NE = NL, TOPK = kTopKSlots, WBLK = kWeightBlockBytes;
+constexpr int kUcntStride = NE + 32;  // word (kUcntStride - 1): total routes of the 128-token unit
 constexpr int NSLOT = 4, WOFF = 32768, SOFF = 36864, SLOTB = 38912;
 constexpr int R2MAX = 96, WOFF_R = 16384, SOFF_R1 = 24576, SOFF_R2 = 32768;
-constexpr int EWS = 3328;
-constexpr int STG = NSLOT * SLOTB, BAR = STG + 69632;
-constexpr int kSmemBytes = BAR + EWS + 1280;
+#if FI_W4A16_PREFILL_FAST && (FI_W4A16_MAX_LOCAL_EXPERTS <= 128)
+constexpr int MAXLAG = 32, MAXSEG = 2 * (NE + 1 + MAXLAG);
+#else
+constexpr int MAXLAG = 12, MAXSEG = 2 * (NE + 1 + MAXLAG);
+#endif
 constexpr int C_QUEUE = 96, C_CDONE = 97, C_LDONE = 98, C_EXIT = 99;
 constexpr int C_DONE = 128, C_READY = 1152;
-constexpr int C_TOT = 3200, C_LB = 3240, C_WORDS = 3400;
-// pull claim word: own 128 B line, apart from the producer's C_QUEUE
-constexpr int C_GQUEUE = 3328;
+constexpr int C_TOT = 3200;
+constexpr int C_LB = C_TOT + NE + 32;       // 3392 for NE=160
+constexpr int C_GQUEUE = C_LB + NE + 32;    // own 128 B cache line (3584 for NE=160)
+constexpr int C_WORDS = C_GQUEUE + 64;
 constexpr int kCounterWords = C_WORDS + 32;
 constexpr int K_G1 = 0, K_G2 = 1, K_CNT = 2, K_CMB = 4, K_PLAN = 5, K_LIST = 7, K_NOP = 8;
-constexpr int MAXLAG = 16, MAXSEG = 2 * (NE + 1 + MAXLAG);
 // Rows of `xt` / `h` one launch may fill: chunk_tokens * 8 routes plus per-expert padding.
-constexpr int kSlotPad = 1152, kSlotSlack = 1088;
+constexpr int kSlotSlack = 32 * NE + 64;
+constexpr int kSlotPad = kSlotSlack + 64;
 // A launch takes at most 8 * chunk_tokens + (kSlotPad - kSlotSlack) routes, so it has at most
 // chunk_tokens / 32 + NE tiles of 256 rows. Up to this chunk size the per-tile done
 // (C_DONE + tile) and ready (C_READY + tile) words never meet.
@@ -88,7 +97,11 @@ struct Shape {
   static constexpr int kNrb1 = 2 * kInter / 256, kNrb2 = kHidden / 256;      // 256-row blocks
   static constexpr int kNkc1 = kHidden / 256, kNkc2 = kInter / 256;          // 256-wide K chunks
   // two K chunks of 64 per ring slot for <= 64-row tiles
+  // Measured on H200 (H=6144, I=768): enabling KPS=2 on GEMM1 alone regresses
+  // M=4096/8192 by 4-9%, so keep kAllowDP1 == kAllowDP.
   static constexpr bool kAllowDP = kHidden % 512 == 0 && kInter % 512 == 0;
+  static constexpr bool kAllowDP1 = kAllowDP;
+  static constexpr bool kAllowDP2 = kAllowDP;
   static constexpr bool kPow2 = (kItems1 & (kItems1 - 1)) == 0 && (kItems2 & (kItems2 - 1)) == 0;
 };
 
@@ -104,17 +117,41 @@ struct Params {
   u16* xt;  // [cap, kHidden] expert-grouped activation rows
   int* ctr;
   int *rev, *ucnt;
-  int lag, M, cap, first, ne;
+  int lag, M, cap, first, ne, topk;
   const u16* x;  // [M, kHidden]
   u16* recv;     // [8, M, kHidden] scaled down rows per (slot, token)
   int cl;        // count and list routes in one pass (one launch covers all tokens)
+  const float* tw;  // [M, topk] FP32 routing weights (used when FI_W4A16_PREFILL_TMA_REDUCE=1)
+  float* row_tw;    // [cap] FP32 expert-grouped routing weights (written by helper_gather)
+  u16* out;         // [M, kHidden] BF16 output (TMA cp.reduce.async.bulk target)
 };
 struct Plan {
   int nwork, nlu, u0, u1;
-  int seg0[MAXSEG + 1], sege[MAXSEG];
-  int ord[NE], rk[NE];
-  int cnt[NE], nt[NE], q[NE], r[NE], off[NE], tb[NE], sh[NE], cut[NE];
+  int seg0[MAXSEG + 1];
+  int cnt[NE], off[NE], cut[NE];
+  u16 sege[MAXSEG];
+  u16 nt[NE], r[NE], tb[NE];
+  u8 ord[NE], rk[NE], q[NE], sh[NE];
 };
+template <int V>
+struct IntC {
+  static constexpr int value = V;
+};
+#if FI_W4A16_USE_V2_LAYOUT
+constexpr int PSTG = 34816;  // 2 x 34,816 B = 69,632 B (1024B-aligned ping-pong publish slots)
+constexpr int EW_STRIDE = 144;
+constexpr int PLAN_OFF = 288;
+constexpr int EWS = PLAN_OFF + ((static_cast<int>(sizeof(Plan)) + 15) / 16) * 16;
+constexpr int STG = NSLOT * SLOTB, BAR = STG + 69632;
+constexpr int kSmemBytes = BAR + EWS + 8 * EW_STRIDE;
+#else
+constexpr int EW_STRIDE = 160;
+constexpr int PLAN_OFF = 256;
+constexpr int EWS = PLAN_OFF + ((static_cast<int>(sizeof(Plan)) + 15) / 16) * 16;
+constexpr int STG = NSLOT * SLOTB, BAR = STG + 69632;
+constexpr int kSmemBytes = BAR + EWS + 8 * EW_STRIDE;
+#endif
+static_assert(kSmemBytes <= 232448, "prefill shared memory exceeds SM90 limit");
 DEVI void tma_load3(u32 dst, const Tmap* m, int c1, int c2, u32 bar) {
   asm volatile(
       "cp.async.bulk.tensor.3d.shared::cluster.global.mbarrier::complete_tx::bytes [%0], [%1, "
@@ -164,31 +201,44 @@ DEVI int tile_of_row(const Plan& pl, int e, int row) {
   const int q = pl.q[e], r = pl.r[e], v = (row + (row >= pl.cut[e] ? pl.sh[e] : 0)) >> 5;
   return pl.tb[e] + (v < r * (q + 1) ? v / (q + 1) : r + (v - r * (q + 1)) / q);
 }
+#if FI_W4A16_USE_V2_LAYOUT
+constexpr int B_F = 0, B_E = 8 * NSLOT, B_IF = 16 * NSLOT, B_IE = B_IF + 16, B_PF = B_IE + 16,
+              B_PE = B_PF + 16, B_PL = B_PE + 16;
+#else
 constexpr int B_F = 0, B_E = 8 * NSLOT, B_IF = 16 * NSLOT, B_IE = B_IF + 16, B_PF = B_IE + 16,
               B_PE = B_PF + 8, B_PL = B_PE + 8;
+#endif
 // Per-expert route counts of one 128-token unit (counting pass of a multi-launch batch).
 DEVI void count_unit(const Params& p, int u, int q, int lane, int ctid, int* hist) {
-  if (ctid < 64) hist[ctid] = 0;
+  static_assert(NE <= 256, "count_unit expects NE <= 256");
+  if (ctid < NE) hist[ctid] = 0;
   bar_sync(1, 256);
   const int t = u * 128 + q * 16 + (lane >> 1);
   if (t < p.M) {
-    const int4 v = AS(const int4, p.ids)[2 * t + (lane & 1)];
-    const int e4[4] = {v.x, v.y, v.z, v.w};
-    for (int k = 0; k < 4; ++k)
-      if (e4[k] >= 0 && e4[k] < p.ne) atomicAdd(hist + e4[k], 1);
+    const int j0 = (lane & 1) * 4;
+    for (int k = 0; k < 4; ++k) {
+      const int j = j0 + k;
+      if (j < p.topk) {
+        const int e = p.ids[(size_t)t * p.topk + j];
+        if (e >= 0 && e < p.ne) atomicAdd(hist + e, 1);
+      }
+    }
   }
   bar_sync(1, 256);
-  if (ctid < 32) {
-    const int c = hist[ctid];
-    int s = c;
-    for (int o = 16; o; o >>= 1) s += shfl_xor(s, o);
-    p.ucnt[u * 64 + ctid] = c;
-    p.ucnt[u * 64 + NL + ctid] = ctid == 31 ? s : 0;  // word 63: routes of the unit
+  const int c = ctid < NE ? hist[ctid] : 0;
+  int s = c;
+  for (int o = 16; o; o >>= 1) s += shfl_xor(s, o);
+  if (ctid < NE) {
+    p.ucnt[u * kUcntStride + ctid] = c;
     if (c) atomicAdd(p.ctr + C_TOT + ctid, c);
-    if (ctid == 0 && s) atomicAdd(p.ctr + C_TOT + NE, s);
   }
+  if (lane == 0) hist[NE + q] = s;
   bar_sync(1, 256);
   if (ctid == 0) {
+    int tot = 0;
+    for (int w = 0; w < 8; ++w) tot += hist[NE + w];
+    p.ucnt[u * kUcntStride + kUcntStride - 1] = tot;
+    if (tot) atomicAdd(p.ctr + C_TOT + NE, tot);
     __threadfence();
     red_release(p.ctr + C_CDONE, 1);
   }
@@ -289,15 +339,20 @@ template <class S>
 DEVI void make_plan(const Params& p, Plan& pl, int lane) {
   const int npos = NE + 1 + p.lag;
   const int u0 = pl.u0, nu = (p.M + 127) >> 7, budget = p.cap - kSlotSlack;
-  int u1 = nu, c = 0;
+  int u1 = nu;
+  int c_arr[kExpGroups];
+#pragma unroll
+  for (int g = 0; g < kExpGroups; ++g) c_arr[g] = 0;
   const int* src = p.ctr + (p.cl ? C_LB : C_TOT);
   if (p.cl || __ldcg(src + NE) <= budget) {
-    c = __ldcg(src + lane);
+#pragma unroll
+    for (int g = 0; g < kExpGroups; ++g) c_arr[g] = __ldcg(src + g * 32 + lane);
   } else {
     // more routes than slots: this launch takes the units that fit
     int run = 0;
     for (int b = u0; b < nu; b += 32) {
-      const int inc = wscan(b + lane < nu ? __ldcg(p.ucnt + (b + lane) * 64 + 63) : 0, lane);
+      const int inc = wscan(
+          b + lane < nu ? __ldcg(p.ucnt + (b + lane) * kUcntStride + kUcntStride - 1) : 0, lane);
       const u32 over = ballot(b + lane < nu && run + inc > budget);
       if (over) {
         u1 = b + __ffs(over) - 1;
@@ -305,14 +360,23 @@ DEVI void make_plan(const Params& p, Plan& pl, int lane) {
       }
       run += shfl(inc, 31);
     }
-    for (int u = u0; u < u1; u += 16) {
-      int v[16];
-      for (int k = 0; k < 16; ++k) v[k] = u + k < u1 ? __ldcg(p.ucnt + (u + k) * 64 + lane) : 0;
-      for (int k = 0; k < 16; ++k)
-        if (u + k < u1) c += v[k];
+#pragma unroll
+    for (int g = 0; g < kExpGroups; ++g) {
+      const int e = g * 32 + lane;
+      int c = 0;
+      for (int u = u0; u < u1; u += 16) {
+        int v[16];
+        for (int k = 0; k < 16; ++k)
+          v[k] = u + k < u1 ? __ldcg(p.ucnt + (u + k) * kUcntStride + e) : 0;
+        for (int k = 0; k < 16; ++k)
+          if (u + k < u1) c += v[k];
+      }
+      c_arr[g] = c;
     }
   }
-  const int nt = (c + 255) >> 8, u = (c + 31) >> 5;
+#pragma unroll
+  for (int g = 0; g < kExpGroups; ++g) pl.cnt[g * 32 + lane] = c_arr[g];
+  __syncwarp();
   // u <= 8 nt: the quotient is 0..8, counted without a division
   auto qdiv = [](int u, int nt) {
     int q = 0;
@@ -323,28 +387,35 @@ DEVI void make_plan(const Params& p, Plan& pl, int lane) {
     const int q = qdiv(u, nt), r = u - q * nt;
     return (r ? q == 7 : q == 8) ? (32 * u - c) & 16 : 0;
   };
-  const int sh = shr(c, nt, u);
-  const int off = wscan(32 * u - sh, lane), tb = wscan(nt, lane);
-  int pos = 0;
-#pragma unroll 4
-  for (int k = 0; k < NL; ++k) {
-    const int ck = shfl(c, k);
-    pos += ck > c || (ck == c && k < lane);
-  }
   auto put = [&](int e, int c, int nt, int u, int off, int tb, int pos, int sh) {
     const int q = qdiv(u, nt), r = u - q * nt, s = r ? r - 1 : nt - 1;
-    pl.cnt[e] = c;
-    pl.nt[e] = nt;
-    pl.q[e] = q;
-    pl.r[e] = r;
+    pl.nt[e] = (u16)nt;
+    pl.q[e] = (u8)q;
+    pl.r[e] = (u16)r;
     pl.off[e] = off - (32 * u - sh);
-    pl.tb[e] = tb - nt;
-    pl.ord[pos] = e;
-    pl.rk[e] = pos;
-    pl.sh[e] = sh;
+    pl.tb[e] = (u16)(tb - nt);
+    pl.ord[pos] = (u8)e;
+    pl.rk[e] = (u8)pos;
+    pl.sh[e] = (u8)sh;
     pl.cut[e] = 32 * (s * q + min(s, r)) + 256 - sh;
   };
-  put(lane, c, nt, u, off, tb, pos, sh);
+  int base_off = 0, base_tb = 0;
+#pragma unroll
+  for (int g = 0; g < kExpGroups; ++g) {
+    const int e = g * 32 + lane;
+    const int c = c_arr[g];
+    const int nt = (c + 255) >> 8, u = (c + 31) >> 5;
+    const int sh = shr(c, nt, u);
+    const int off_w = wscan(32 * u - sh, lane), tb_w = wscan(nt, lane);
+    int pos = 0;
+    for (int k = 0; k < NE; ++k) {
+      const int ck = pl.cnt[k];
+      pos += ck > c || (ck == c && k < e);
+    }
+    put(e, c, nt, u, base_off + off_w, base_tb + tb_w, pos, sh);
+    base_off += shfl(off_w, 31);
+    base_tb += shfl(tb_w, 31);
+  }
   if (lane == 0) {
     pl.u1 = u1;
     pl.nlu = p.cl ? 0 : u1 - u0;
@@ -369,7 +440,7 @@ DEVI void make_plan(const Params& p, Plan& pl, int lane) {
       int st = base + tot - own;
       for (int k = 0; k < 2; ++k) {
         pl.seg0[2 * i + k] = st;
-        pl.sege[2 * i + k] = ek[k] | (k << 8);
+        pl.sege[2 * i + k] = (u16)(ek[k] | (k << 8));
         st += sz[k];
       }
     }
@@ -381,7 +452,11 @@ DEVI void make_plan(const Params& p, Plan& pl, int lane) {
   }
   __syncwarp();
 }
+#if FI_W4A16_USE_V2_LAYOUT
+constexpr int B_MF = 136, B_ME = 144, B_MBOX = 152;
+#else
 constexpr int B_MF = 224, B_ME = 232, B_MBOX = 240;
+#endif
 DEVI void prefetch_chunk(const u8* b, int hf) {
   if (hf == 1)
     prefetch_l2(b + 16384, 16384 + 3072);
@@ -541,7 +616,11 @@ DEVI void producer(const Params& p, u8* sm, Plan& pl, u32 bars, int* iq) {
 #define LOAD_ITEM(KPS, RG2, TX, TW)                                                         \
   load_item<KPS, RG2>(ring, bars, TX, TW, wb, n, row0, blk0, nrb, hf, nkb, slot, ph, crank, \
                       p.ctr + C_QUEUE, mph, nxt)
+#if FI_W4A16_PREFILL_FAST
+    if ((kind == K_G1 ? S::kAllowDP1 : S::kAllowDP2) && rg2 && n <= 64)
+#else
     if (S::kAllowDP && rg2 && n <= 64)
+#endif
       LOAD_ITEM(2, true, (kind ? p.th2 : p.tx2) + widx(n), tw + 4);
     else if (rg2)
       LOAD_ITEM(1, true, txh, tw + 2);
@@ -555,6 +634,79 @@ DEVI void publisher(const Params& p, u8* sm, u32 bars, const int* pq, const Plan
   const u32 stg = smem_u32(sm + STG);
   if (lane == 0)
     for (int i = 0; i < NW; ++i) tmap_acquire(p.th + i);
+#if FI_W4A16_USE_V2_LAYOUT
+  constexpr bool kTmaReduce = kTmaReduceFlag && !S::kPostNorm;
+  int ps = 0;
+  u32 ph = 0;
+  for (;;) {
+    mbar_wait(bars + B_PF + 8 * ps, ph);
+    const int* cur = pq + 8 * ps;
+    const int kind = cur[0], bi = cur[1], row0 = cur[2], n = cur[3], tile = cur[4], e = cur[5];
+    const bool rg2 = cur[6] != 0;
+    const u32 stg_cur = stg + ps * PSTG;
+    __syncwarp();
+    if (kind < 0) break;
+    if (kind == K_G1) {
+      const int wq = lane >> 2, wa = lane & 3;
+      for (int T = 0; T < (rg2 ? 2 : 1); ++T)
+        for (int tok = 0; tok < n; ++tok) {
+          const u32 row = stg_cur + T * 16384 + tok * 128, x = tok & 7;
+          const u32 v = lds32(row + ((wq ^ x) << 4) + 4 * wa);
+          __syncwarp();
+          sts32(row + (((4 * (wq & 1) + wa) ^ x) << 4) + 4 * (wq >> 1), v);
+          __syncwarp();
+        }
+      fence_async();
+      __syncwarp();
+      if (lane == 0) {
+        tma_store(p.th + widx(n), bi * (rg2 ? 128 : 64), row0, stg_cur);
+        if (rg2) tma_store(p.th + widx(n), bi * 128 + 64, row0, stg_cur + 16384);
+        bulk_commit_wait_read();
+        mbar_arrive(bars + B_PE + 8 * ps);
+        bulk_wait();
+        fence_async_global();
+        red_release(p.ctr + C_DONE + tile, rg2 ? 2 : 1);
+      }
+      __syncwarp();
+    } else {
+      const int r0 = row0 - pl.off[e];
+      const int rem = pl.cnt[e] - r0;
+      const int nr = rem > 0 ? min(n, rem) : 0;
+      if (nr > 0) {
+        const int rs = rg2 ? 528 : 272, cb = rg2 ? 512 : 256;
+        const size_t row_bytes = (size_t)S::kHidden * 2;
+        const size_t col_off = (size_t)bi * cb;
+        // Single-slot GEMM2 publish (n <= 128, <= 64 when rg2): <= 4 rows/lane.
+        int tjs[4];
+#pragma unroll
+        for (int k = 0; k < 4; ++k) {
+          const int i = lane + k * 32;
+          if (i < nr) tjs[k] = __ldcg(p.rev + rev_at(p, e, r0 + i));
+        }
+#pragma unroll
+        for (int k = 0; k < 4; ++k) {
+          const int i = lane + k * 32;
+          if (i < nr) {
+            const int tj = tjs[k], t = tj >> 3;
+            if constexpr (kTmaReduce) {
+              bulk_reduce_add_bf16(AS(u8, p.out) + (size_t)t * row_bytes + col_off,
+                                   stg_cur + i * rs, cb);
+            } else {
+              bulk_s2g(AS(u8, p.recv) + ((size_t)(tj & 7) * p.M + t) * row_bytes + col_off,
+                       stg_cur + i * rs, cb);
+            }
+          }
+        }
+        bulk_commit_wait_read();
+      }
+      __syncwarp();
+      if (lane == 0) {
+        mbar_arrive(bars + B_PE + 8 * ps);
+      }
+    }
+    advance<2>(ps, ph);
+  }
+#else
   u32 ph = 0;
   for (;;) {
     mbar_wait(bars + B_PF, ph);
@@ -598,14 +750,21 @@ DEVI void publisher(const Params& p, u8* sm, u32 bars, const int* pq, const Plan
       if (lane == 0) mbar_arrive(bars + B_PE);
     }
   }
+#endif
   bulk_wait();
   fence_async_global();
 }
-template <class S, int N>
+template <class S, int N, bool kUseDP = (S::kAllowDP && N <= 64)>
 DEVI void item(const Params& p, u8* sm, u32 bars, int* pq, const int* d, int q, int lane, int& slot,
-               u32& ph, u32& pph) {
+               u32& ph,
+#if FI_W4A16_USE_V2_LAYOUT
+               int& ps, u32& pph
+#else
+               u32& pph
+#endif
+) {
   constexpr bool R2 = N <= R2MAX;
-  constexpr int KPS = S::kAllowDP && R2 && N <= 64 ? 2 : 1, NT = R2 ? 2 : 1;
+  constexpr int KPS = (kUseDP && R2 && N <= 64) ? 2 : 1, NT = R2 ? 2 : 1;
   constexpr bool DP = KPS == 2;
   const int g = lane >> 2;
   const u32 odd = (tid_x() >> 5) & 1, crank = cl_rank();
@@ -615,7 +774,7 @@ DEVI void item(const Params& p, u8* sm, u32 bars, int* pq, const int* d, int q, 
     if (R2) acc[64 + i] = 0.f;
   }
   // epilogue-only inputs go to shared memory: no registers held through the main loop
-  const u8* ew = sm + BAR + EWS + 160 * q;
+  const u8* ew = sm + BAR + EWS + EW_STRIDE * q;
   const u32 ews = smem_u32(ew);
   const int nkb = (d[0] == K_G1 ? S::kHidden : S::kInter) / 64;
   {
@@ -690,6 +849,119 @@ DEVI void item(const Params& p, u8* sm, u32 bars, int* pq, const int* d, int q, 
   __syncwarp();
   if (lane == 0) release_slot(bars + B_E + 8 * prev, crank);
   const int kind = d[0], bi = d[2], row0 = d[3], tile = d[5];
+#if FI_W4A16_USE_V2_LAYOUT
+  constexpr bool kTmaReduce = kTmaReduceFlag && !S::kPostNorm;
+  asm volatile("cp.async.wait_all;" ::: "memory");
+  __syncwarp();
+  const float cs = AS(const float, ew)[0] * 16384.f;
+  const float csu = kind == K_G1 ? AS(const float, ew)[1] * 16384.f : 0.f;
+  float nwv[NT][2];
+  if constexpr (S::kPostNorm) {
+#pragma unroll
+    for (int T = 0; T < NT; ++T)
+#pragma unroll
+      for (int u = 0; u < 2; ++u) nwv[T][u] = AS(const float, ew + 16 + (g * NT + T) * 8)[u];
+  }
+  const u32 tx = tid_x();
+  const int q_ep = (tx >> 5) - 4, lane_ep = tx & 31;
+  if (kind == K_G1) {
+    u8* stg_cur = sm + STG + ps * PSTG;
+    mbar_wait(bars + B_PE + 8 * ps, pph ^ 1);
+#pragma unroll
+    for (int T = 0; T < NT; ++T) {
+      const int ao = 64 * T;
+      const u32 sbh = smem_u32(stg_cur + T * 16384);
+      const int mi = lane_ep >> 3, rr = lane_ep & 7;
+#pragma unroll
+      for (int nb = 0; nb < N / 8; nb += 4) {
+        u32 r[4];
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+          const int nj = nb + i;
+          if (nj < N / 8)
+            r[i] = bf2(silu(acc[ao + 4 * nj] * cs) * (acc[ao + 4 * nj + 2] * csu),
+                       silu(acc[ao + 4 * nj + 1] * cs) * (acc[ao + 4 * nj + 3] * csu));
+        }
+        const int tok = 8 * (nb + mi) + rr;
+        const u32 a = sbh + tok * 128 + ((q_ep ^ (tok & 7)) << 4);
+        if (nb + 4 <= N / 8)
+          stmatrix_t(a, r);
+        else
+          stmatrix_t2(a, r[0], r[1]);
+      }
+    }
+    fence_async();
+    bar_sync(1, 256);
+    if (q_ep == 0 && lane_ep == 0) {
+      int* cur = pq + 8 * ps;
+      cur[0] = kind;
+      cur[1] = bi;
+      cur[2] = row0;
+      cur[3] = N;
+      cur[4] = tile;
+      cur[5] = d[1];
+      cur[6] = R2 ? 1 : 0;
+      mbar_arrive(bars + B_PF + 8 * ps);
+    }
+    advance<2>(ps, pph);
+  } else {
+    constexpr int RS = R2 ? 528 : 272;
+    constexpr int kJTot = N / 16;
+    const int m = lane_ep >> 3, rr = lane_ep & 7, c = 2 * (q_ep & 3) + (m & 1);
+    const int t4_ep = lane_ep & 3;
+    const u32 sb_off = (8 * (m >> 1) + rr) * RS + (q_ep >> 2) * 128 + (c << 4);
+    constexpr bool kSplitG2 = R2 ? (N > 64) : (N > 128);
+    constexpr int kJ0 = kSplitG2 ? (R2 ? 3 : 8) : kJTot;
+    auto emit_g2_chunk = [&](auto jb_c, auto je_c) {
+      constexpr int kJB = decltype(jb_c)::value;
+      constexpr int kJE = decltype(je_c)::value;
+      u8* stg_cur = sm + STG + ps * PSTG;
+      const u32 stg_u = smem_u32(stg_cur);
+      mbar_wait(bars + B_PE + 8 * ps, pph ^ 1);
+#pragma unroll
+      for (int T = 0; T < NT; ++T) {
+        const int ao = 64 * T;
+        const float s0 = S::kPostNorm ? (cs * nwv[T][0]) : cs;
+        const float s8 = S::kPostNorm ? (cs * nwv[T][1]) : cs;
+        const u32 sb = stg_u + sb_off + (R2 ? T * 256 : 0);
+#pragma unroll
+        for (int j2 = kJB; j2 < kJE; ++j2) {
+          u32 r[4];
+#pragma unroll
+          for (int u = 0; u < 2; ++u) {
+            const int ai = ao + 4 * (2 * j2 + u);
+            if constexpr (kTmaReduce) {
+              const float2 tw2 = ldcg_f2(p.row_tw + row0 + 8 * (2 * j2 + u) + 2 * t4_ep);
+              const float sw0 = cs * tw2.x, sw1 = cs * tw2.y;
+              r[2 * u] = bf2(acc[ai] * sw0, acc[ai + 1] * sw1);
+              r[2 * u + 1] = bf2(acc[ai + 2] * sw0, acc[ai + 3] * sw1);
+            } else {
+              r[2 * u] = bf2(acc[ai] * s0, acc[ai + 1] * s0);
+              r[2 * u + 1] = bf2(acc[ai + 2] * s8, acc[ai + 3] * s8);
+            }
+          }
+          stmatrix_t(sb + 16 * RS * (j2 - kJB), r);
+        }
+      }
+      fence_async();
+      bar_sync(1, 256);
+      if (q_ep == 0 && lane_ep == 0) {
+        int* cur = pq + 8 * ps;
+        cur[0] = kind;
+        cur[1] = bi;
+        cur[2] = row0 + 16 * kJB;
+        cur[3] = 16 * (kJE - kJB);
+        cur[4] = tile;
+        cur[5] = d[1];
+        cur[6] = R2 ? 1 : 0;
+        mbar_arrive(bars + B_PF + 8 * ps);
+      }
+      advance<2>(ps, pph);
+    };
+    emit_g2_chunk(IntC<0>{}, IntC<kJ0>{});
+    if constexpr (kSplitG2) emit_g2_chunk(IntC<kJ0>{}, IntC<kJTot>{});
+  }
+#else
   u8* stg = sm + STG;
   mbar_wait(bars + B_PE, pph ^ 1);
   pph ^= 1;
@@ -757,6 +1029,7 @@ DEVI void item(const Params& p, u8* sm, u32 bars, int* pq, const int* d, int q, 
     pq[5] = d[1];
     mbar_arrive(bars + B_PF);
   }
+#endif
 }
 DEVI void transpose4(uint4& v, bool b0, bool b1) {
   u32 s0 = b1 ? v.x : v.z, s1 = b1 ? v.y : v.w;
@@ -788,28 +1061,44 @@ DEVI void list_unit(const Params& p, int u, int ctid, int* hist) {
   const int t = 128 * u + ctid;
   int e8[8], lr[8];
   if (ctid < 128 && t < p.M) {
-    const int4 a = AS(const int4, p.ids)[2 * t], c = AS(const int4, p.ids)[2 * t + 1];
-    e8[0] = a.x;
-    e8[1] = a.y;
-    e8[2] = a.z;
-    e8[3] = a.w;
-    e8[4] = c.x;
-    e8[5] = c.y;
-    e8[6] = c.z;
-    e8[7] = c.w;
-    for (int j = 0; j < TOPK; ++j)
+    const int* row = p.ids + (size_t)t * p.topk;
+#if FI_W4A16_PREFILL_FAST
+#pragma unroll
+    for (int j = 0; j < TOPK; ++j) {
+      if (j < p.topk) {
+        e8[j] = row[j];
+        if (e8[j] >= 0 && e8[j] < p.ne) lr[j] = atomicAdd(hist + e8[j], 1);
+      } else {
+        e8[j] = -1;
+      }
+    }
+#else
+    for (int j = 0; j < p.topk; ++j) {
+      e8[j] = row[j];
       if (e8[j] >= 0 && e8[j] < p.ne) lr[j] = atomicAdd(hist + e8[j], 1);
+    }
+#endif
   }
   bar_sync(1, 256);
   if (ctid < NE) hist[NE + ctid] = hist[ctid] ? atomicAdd(p.ctr + C_LB + ctid, hist[ctid]) : 0;
   bar_sync(1, 256);
   if (ctid < 128 && t < p.M)
+#if FI_W4A16_PREFILL_FAST
+#pragma unroll
     for (int j = 0; j < TOPK; ++j)
+      if (j < p.topk && e8[j] >= 0 && e8[j] < p.ne) {
+        const int r = hist[NE + e8[j]] + lr[j];
+        p.rev[rev_at(p, e8[j], r)] = t * 8 + j;
+        p.rev[rev_at(p, NE, t * 8 + j)] = r;
+      }
+#else
+    for (int j = 0; j < p.topk; ++j)
       if (e8[j] >= 0 && e8[j] < p.ne) {
         const int r = hist[NE + e8[j]] + lr[j];
         p.rev[rev_at(p, e8[j], r)] = t * 8 + j;
         p.rev[rev_at(p, NE, t * 8 + j)] = r;
       }
+#endif
   bar_sync(1, 256);
   if (ctid == 0) {
     __threadfence();
@@ -848,8 +1137,8 @@ DEVI void helper_gather(const Params& p, const Plan& pl, int lane) {
   int x = locate(claim_k()), tj = route(x);
   while (x != END) {
     const int e = x >> 20, t = tj >> 3;
-    const int le = lane < TOPK ? __ldcg(p.ids + 8 * t + lane) : -1;
-    int fr = lane < TOPK ? __ldcg(p.rev + rev_at(p, NE, 8 * t + lane)) : 0;
+    const int le = lane < p.topk ? __ldcg(p.ids + (size_t)t * p.topk + lane) : -1;
+    int fr = lane < p.topk ? __ldcg(p.rev + rev_at(p, NE, 8 * t + lane)) : 0;
     const int xn = locate(claim_k());
     const bool v = le >= 0 && le < p.ne;
     // a token is copied once, by its first route in plan order, to all its rows
@@ -864,6 +1153,27 @@ DEVI void helper_gather(const Params& p, const Plan& pl, int lane) {
     const int drow = v ? pl.off[le] + fr : 0;
     const uint4* src = AS(const uint4, p.x + (size_t)t * S::kHidden) + lo + 2 * (c & 3) + (c >> 2);
     const int tjn = route(xn);
+#if FI_W4A16_PREFILL_FAST
+    // Helper warps run under nreg_dec<56>(); w[8] + full unroll spills ~909k
+    // local-memory ops per launch on H=6144. Keeping 4 uint4s live (16 regs)
+    // with unroll(1) eliminates helper_gather register spills completely.
+#pragma unroll 1
+    for (int h = 0; h < kCh; h += 4) {
+      uint4 w[4];
+#pragma unroll
+      for (int k2 = 0; k2 < 4; ++k2)
+        if (h + k2 < kCh) w[k2] = ld_na(src + 32 * (h + k2));
+#pragma unroll
+      for (int k2 = 0; k2 < 4; ++k2)
+        if (h + k2 < kCh) transpose4(w[k2], lane & 1, lane & 2);
+      for (u32 m = dm; m; m &= m - 1) {
+        uint4* dst = AS(uint4, p.xt + (size_t)shfl(drow, __ffs(m) - 1) * S::kHidden) + lo + c;
+#pragma unroll
+        for (int k2 = 0; k2 < 4; ++k2)
+          if (h + k2 < kCh) dst[32 * (h + k2)] = w[k2];
+      }
+    }
+#else
 #pragma unroll
     for (int h = 0; h < kCh; h += 8) {
       uint4 w[8];
@@ -876,6 +1186,10 @@ DEVI void helper_gather(const Params& p, const Plan& pl, int lane) {
         for (int k2 = 0; k2 < 8; ++k2)
           if (h + k2 < kCh) dst[32 * (h + k2)] = w[k2];
       }
+    }
+#endif
+    if constexpr (kTmaReduceFlag && !S::kPostNorm) {
+      if (v) p.row_tw[drow] = __ldg(p.tw + (size_t)t * p.topk + lane);
     }
     __syncwarp();
     if (v) red_release(p.ctr + C_READY + tile_of_row(pl, le, fr), 1);
@@ -894,16 +1208,24 @@ __global__ void __launch_bounds__(384, 1) moe_prefill_kernel(const __grid_consta
 #if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 900)
   extern __shared__ __align__(1024) u8 sm[];
   const u32 bars = smem_u32(sm + BAR);
+#if FI_W4A16_USE_V2_LAYOUT
+  int* iq = AS(int, sm + BAR + 160);
+  int* pq = AS(int, sm + BAR + 224);
+  Plan& pl = *AS(Plan, sm + BAR + PLAN_OFF);
+  static_assert(PLAN_OFF + sizeof(Plan) <= EWS, "plan overlaps the epilogue inputs");
+#else
   int* iq = AS(int, sm + BAR + 128);
   int* pq = iq + 16;
   Plan& pl = *AS(Plan, sm + BAR + 256);
   static_assert(256 + sizeof(Plan) <= EWS, "plan overlaps the epilogue inputs");
+#endif
   const int tid = threadIdx.x;
   pdl_trigger();  // the next chunk's launch reads nothing before pdl_wait
   pdl_wait();
   const int u0 = p.first ? 0 : __ldcg(p.ctr + C_WORDS);
   if (u0 >= (p.M + 127) >> 7) return;
   if (tid == 0) {
+    if (blockIdx.x == 0) atomicAdd(p.ctr + C_WORDS + 16, 1);
     pl.u0 = u0;
     for (int i = 0; i < NSLOT; ++i) {
       mbar_init(bars + B_F + 8 * i, 1);
@@ -940,7 +1262,12 @@ __global__ void __launch_bounds__(384, 1) moe_prefill_kernel(const __grid_consta
     const int ctid = tid - 128, q = ctid >> 5, lane = ctid & 31;
     int* hist = AS(int, sm + STG);
     int slot = 0;
+#if FI_W4A16_USE_V2_LAYOUT
+    int ps = 0;
     u32 ph = 0, qn = 0, pph = 0;
+#else
+    u32 ph = 0, qn = 0, pph = 0;
+#endif
     for (;;) {
       const u32 qs = qn & 1, qph = (qn >> 1) & 1;
       mbar_wait(bars + B_IF + 8 * qs, qph);
@@ -961,10 +1288,36 @@ __global__ void __launch_bounds__(384, 1) moe_prefill_kernel(const __grid_consta
       else if (kind == K_LIST)
         list_unit(p, d[1], ctid, hist);
       else if (kind >= 0) {
+#if FI_W4A16_USE_V2_LAYOUT
+#define ITEM_CASE(W)                                                                           \
+  case W:                                                                                      \
+    if constexpr ((W) <= 64 && (S::kAllowDP1 != S::kAllowDP2)) {                               \
+      if (kind == K_G1 ? S::kAllowDP1 : S::kAllowDP2)                                          \
+        item<S, W, true>(p, sm, bars, pq, d, q, lane, slot, ph, ps, pph);                      \
+      else                                                                                     \
+        item<S, W, false>(p, sm, bars, pq, d, q, lane, slot, ph, ps, pph);                     \
+    } else {                                                                                   \
+      item<S, W, ((W) <= 64 && S::kAllowDP1)>(p, sm, bars, pq, d, q, lane, slot, ph, ps, pph); \
+    }                                                                                          \
+    break;
+#elif FI_W4A16_PREFILL_FAST
+#define ITEM_CASE(W)                                                                       \
+  case W:                                                                                  \
+    if constexpr ((W) <= 64 && (S::kAllowDP1 != S::kAllowDP2)) {                           \
+      if (kind == K_G1 ? S::kAllowDP1 : S::kAllowDP2)                                      \
+        item<S, W, true>(p, sm, bars, pq, d, q, lane, slot, ph, pph);                      \
+      else                                                                                 \
+        item<S, W, false>(p, sm, bars, pq, d, q, lane, slot, ph, pph);                     \
+    } else {                                                                               \
+      item<S, W, ((W) <= 64 && S::kAllowDP1)>(p, sm, bars, pq, d, q, lane, slot, ph, pph); \
+    }                                                                                      \
+    break;
+#else
 #define ITEM_CASE(W)                                        \
   case W:                                                   \
     item<S, W>(p, sm, bars, pq, d, q, lane, slot, ph, pph); \
     break;
+#endif
         switch (d[4]) {
           ITEM_CASE(32)
           ITEM_CASE(64)
@@ -984,9 +1337,15 @@ __global__ void __launch_bounds__(384, 1) moe_prefill_kernel(const __grid_consta
       if (kind < 0) break;
     }
     if (ctid == 0) {
+#if FI_W4A16_USE_V2_LAYOUT
+      mbar_wait(bars + B_PE + 8 * ps, pph ^ 1);
+      pq[8 * ps] = -1;
+      mbar_arrive(bars + B_PF + 8 * ps);
+#else
       mbar_wait(bars + B_PE, pph ^ 1);
       pq[0] = -1;
       mbar_arrive(bars + B_PF);
+#endif
     }
   }
   // last CTA zeroes counters, sets the batch cursor
@@ -1012,7 +1371,7 @@ __global__ void __launch_bounds__(384, 1) moe_prefill_kernel(const __grid_consta
 template <int kHidden, bool kPostNorm>
 __global__ void __launch_bounds__(256, kHidden <= 4096 ? 2 : 1)
     moe_finalize_kernel(const u16* recv, const int* ids, const float* tw, u16* out, int rows,
-                        int num_experts, float eps) {
+                        int num_experts, int topk, float eps) {
   static_assert(kHidden % 256 == 0);
   constexpr int kRowVecs = kHidden / 8, kVPL = kHidden / 256;
   extern __shared__ __align__(16) u8 fsm[];
@@ -1024,7 +1383,7 @@ __global__ void __launch_bounds__(256, kHidden <= 4096 ? 2 : 1)
   uint4 v[kVPL];
   bool live = false;
   auto load = [&](int r) {
-    const int e = __ldg(ids + r * TOPK + j);
+    const int e = j < topk ? __ldg(ids + (size_t)r * topk + j) : -1;
     live = e >= 0 && e < num_experts;
     for (int i = 0; i < kVPL; ++i)
       v[i] = live ? __ldcs(rj + (size_t)r * kRowVecs + i * 32) : make_uint4(0u, 0u, 0u, 0u);
@@ -1044,7 +1403,7 @@ __global__ void __launch_bounds__(256, kHidden <= 4096 ? 2 : 1)
     if constexpr (kPostNorm)
       for (int o = 16; o; o >>= 1) ss += shfl_xor(ss, o);
     if (lane == 0) {
-      const float w = live ? tw[r * TOPK + j] : 0.f;
+      const float w = live ? tw[(size_t)r * topk + j] : 0.f;
       cs[j] = kPostNorm ? w * rsqrtf(ss * (1.f / kHidden) + eps) : w;
     }
     const int rn = r + gridDim.x;
@@ -1077,6 +1436,92 @@ __global__ void __launch_bounds__(256, kHidden <= 4096 ? 2 : 1)
 template <int kHidden>
 constexpr int finalize_smem_bytes() {
   return TOPK * kHidden * 2 + 32;
+}
+
+// 0-smem register-only finalize for kPostNorm == false (FI_W4A16_PREFILL_FAST).
+// Each CTA processes 256 uint4 vectors (2048 BF16 elements) of one token row;
+// full-occupancy grid (M * ceil(kHidden / 2048)) saturates HBM bandwidth with
+// bit-identical FP32 accumulation order to moe_finalize_kernel.
+template <int kHidden, int kFixedTopK, bool kHasResidual = false>
+__global__ void __launch_bounds__(256, 4)
+    moe_finalize_fast_kernel(const u16* __restrict__ recv, const int* __restrict__ ids,
+                             const float* __restrict__ tw, u16* __restrict__ out, int rows,
+                             int num_experts, int topk,
+                             const u16* __restrict__ residual = nullptr) {
+  static_assert(kHidden % 256 == 0);
+  constexpr int kRowVecs = kHidden / 8;
+  constexpr int kCtasPerRow = (kRowVecs + 255) / 256;
+  const int bid = blockIdx.x;
+  const int r = bid / kCtasPerRow;
+  const int ch = (bid - r * kCtasPerRow) * 256 + threadIdx.x;
+  if constexpr (kRowVecs % 256 != 0) {
+    if (ch >= kRowVecs) return;
+  }
+  const int K = kFixedTopK > 0 ? kFixedTopK : topk;
+  const size_t row_off = (size_t)r * kRowVecs + ch;
+  const size_t slot_stride = (size_t)rows * kRowVecs;
+  const uint4* __restrict__ rbase = AS(const uint4, recv) + row_off;
+  const int* __restrict__ id_row = ids + (size_t)r * K;
+  const float* __restrict__ tw_row = tw + (size_t)r * K;
+
+  float o0 = 0.f, o1 = 0.f, o2 = 0.f, o3 = 0.f;
+  float o4 = 0.f, o5 = 0.f, o6 = 0.f, o7 = 0.f;
+
+  if constexpr (kFixedTopK > 0) {
+    constexpr int kArrN = kFixedTopK > 0 ? kFixedTopK : 1;
+    float w[kArrN];
+    uint4 v[kArrN];
+#pragma unroll
+    for (int s = 0; s < kFixedTopK; ++s) {
+      const int e = __ldg(id_row + s);
+      const bool live = (unsigned)e < (unsigned)num_experts;
+      w[s] = live ? __ldg(tw_row + s) : 0.f;
+      v[s] = live ? __ldcs(rbase + (size_t)s * slot_stride) : make_uint4(0u, 0u, 0u, 0u);
+    }
+#pragma unroll
+    for (int s = 0; s < kFixedTopK; ++s) {
+      const float c = w[s];
+      o0 = fmaf(c, bf_lo(v[s].x), o0);
+      o1 = fmaf(c, bf_hi(v[s].x), o1);
+      o2 = fmaf(c, bf_lo(v[s].y), o2);
+      o3 = fmaf(c, bf_hi(v[s].y), o3);
+      o4 = fmaf(c, bf_lo(v[s].z), o4);
+      o5 = fmaf(c, bf_hi(v[s].z), o5);
+      o6 = fmaf(c, bf_lo(v[s].w), o6);
+      o7 = fmaf(c, bf_hi(v[s].w), o7);
+    }
+  } else {
+    for (int s = 0; s < K; ++s) {
+      const int e = __ldg(id_row + s);
+      if ((unsigned)e < (unsigned)num_experts) {
+        const float c = __ldg(tw_row + s);
+        const uint4 v = __ldcs(rbase + (size_t)s * slot_stride);
+        o0 = fmaf(c, bf_lo(v.x), o0);
+        o1 = fmaf(c, bf_hi(v.x), o1);
+        o2 = fmaf(c, bf_lo(v.y), o2);
+        o3 = fmaf(c, bf_hi(v.y), o3);
+        o4 = fmaf(c, bf_lo(v.z), o4);
+        o5 = fmaf(c, bf_hi(v.z), o5);
+        o6 = fmaf(c, bf_lo(v.w), o6);
+        o7 = fmaf(c, bf_hi(v.w), o7);
+      }
+    }
+  }
+
+  if constexpr (kHasResidual) {
+    const uint4 res = __ldcs(AS(const uint4, residual) + row_off);
+    o0 += bf_lo(res.x);
+    o1 += bf_hi(res.x);
+    o2 += bf_lo(res.y);
+    o3 += bf_hi(res.y);
+    o4 += bf_lo(res.z);
+    o5 += bf_hi(res.z);
+    o6 += bf_lo(res.w);
+    o7 += bf_hi(res.w);
+  }
+
+  AS(uint4, out)[row_off] =
+      make_uint4(bf2(o0, o1), bf2(o2, o3), bf2(o4, o5), bf2(o6, o7));
 }
 
 #undef DEVI

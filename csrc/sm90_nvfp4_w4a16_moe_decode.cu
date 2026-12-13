@@ -46,12 +46,23 @@ template <int RW, int NT, int NS, int MW>
 constexpr int ring_depth() {
   constexpr int KW = 8 / RW;
   constexpr bool IT2K = NT == 4 && MW == 1;
-  return std::min({NS, kNkc1 / KW - (IT2K ? 1 : 0), kNkc2 / KW});
+#if FI_W4A16_DECODE_FAST
+  constexpr int st1h = (kNkc2 + KW - 1) / KW;
+#else
+  constexpr int st1h = kNkc2 / KW;
+#endif
+  return std::min({NS, kNkc1 / KW - (IT2K ? 1 : 0), st1h});
 }
 // The 128-row-block configuration (two consumer warps per 16-row group, K split
-// across them) needs an even number of 256-wide K chunks in both GEMMs.
+// across them). When FI_W4A16_DECODE_FAST is enabled, odd kNkc2 >= 3 (e.g. I=768 ->
+// kNkc2=3, ST1H=2) is supported by skipping the tail kw=1 load/compute on the last stage.
+#if FI_W4A16_DECODE_FAST
+constexpr bool kUseHalfBlocks =
+    kNkc1 % 2 == 0 && kNkc1 / 2 - 1 >= 2 && (kNkc2 + 1) / 2 >= 2;
+#else
 constexpr bool kUseHalfBlocks =
     kNkc1 % 2 == 0 && kNkc2 % 2 == 0 && kNkc1 / 2 - 1 >= 2 && kNkc2 / 2 >= 2;
+#endif
 
 // Tuned configurations (measured on H200 for hidden = intermediate = 4096, 32 local
 // experts, top-8). Columns: max tokens, RW, NT, NS, MW, dynamic shared memory.
@@ -74,7 +85,12 @@ struct Cfg {
     const int64_t pmax = 8LL * M, tiles = kMaxLocalExperts + (pmax + T - 1) / T;
     auto al = [](int64_t b) { return (b + 255) / 256 * 256; };
     sizes[0] = al(tiles * Split::ST1H * T * XP);                          // inter
+#if FI_W4A16_DECODE_FAST
+    // RW==4 (HB=true) streams activations directly from P.x (xdir=true) and never touches P.xs.
+    sizes[1] = (RW == 4) ? 256 : al(tiles * Split::ST1X * T * XP);        // xs
+#else
     sizes[1] = al(tiles * Split::ST1X * T * XP);                          // xs
+#endif
     sizes[2] = al(MW < 32 && Split::KSX > 1 ? 4LL * pmax * kH * 4 : 16);  // ypart
     sizes[3] = al(pmax * kH * 2);                                         // yh
   }
@@ -110,7 +126,15 @@ using SmallestCfg = std::conditional_t<kUseHalfBlocks, Cfg<4, 4, 4, 1>, Cfg<8, 4
 // Dispatch by token count; F(Cfg<...>, smem) is called with the chosen configuration.
 template <class F>
 void dispatch(int M, F&& f) {
-  if (M <= 16) {
+#if FI_W4A16_DECODE_FAST
+  // When kNkc2 is odd (e.g. I=768 -> kNkc2=3), HB=true (RW=4, NS=2) accelerates
+  // low-occupancy M<=4 (1.40x at M=1, 1.05x at M=4) while RW=8 (NS=3) already
+  // saturates H200 SMs at M>=8 and avoids the M=16 regression.
+  constexpr int kSmallestMaxM = (kUseHalfBlocks && (kNkc2 % 2 != 0)) ? 4 : 16;
+#else
+  constexpr int kSmallestMaxM = 16;
+#endif
+  if (M <= kSmallestMaxM) {
     f(SmallestCfg{}, 232448);
   } else if (M <= 32) {
     f(Cfg<8, 4, 4, 1>{}, 232448);
@@ -123,7 +147,7 @@ void dispatch(int M, F&& f) {
   } else if (M <= 512) {
     f(Cfg<8, 8, 3, 16>{}, 228352);
   } else if (M <= 1024) {
-    f(Cfg<8, 8, 3, 32>{}, 229376);
+    f(Cfg<8, 8, 2, 32>{}, 229376);
   } else {
     TVM_FFI_THROW(ValueError) << "sm90_nvfp4_w4a16_moe decode kernel takes at most 1024 tokens per "
                                  "launch, got "
@@ -142,7 +166,7 @@ void check_expert_params(const TensorView& w13, const TensorView& w13_scale,
   check_dtype(w2_scale, dl_float32, "w2_scale");
   check_dtype(norm_weight, dl_float32, "norm_weight");
   TVM_FFI_ICHECK(num_experts >= 1 && num_experts <= kMaxLocalExperts)
-      << "num_experts must be in [1, 32], got " << num_experts;
+      << "num_experts must be in [1, " << kMaxLocalExperts << "], got " << num_experts;
   TVM_FFI_ICHECK(w13_scale.numel() >= num_experts && w13_up_scale.numel() >= num_experts &&
                  w2_scale.numel() >= num_experts)
       << "global scales must hold num_experts values";
@@ -180,12 +204,13 @@ int64_t sm90_nvfp4_w4a16_moe_decode_scratch_bytes(int64_t device) {
   return static_cast<int64_t>(num_sms(static_cast<int>(device))) * 64 * 1040;
 }
 
-void sm90_nvfp4_w4a16_moe_decode_run(TensorView hidden_states, TensorView topk_ids,
-                                     TensorView topk_weights, TensorView w13, TensorView w13_scale,
-                                     TensorView w13_up_scale, TensorView w2, TensorView w2_scale,
-                                     TensorView norm_weight, TensorView out, TensorView buffer,
-                                     TensorView counters, TensorView scratch, int64_t num_experts,
-                                     double eps, bool enable_pdl) {
+namespace {
+
+void decode_run_impl(TensorView hidden_states, TensorView topk_ids, TensorView topk_weights,
+                     TensorView w13, TensorView w13_scale, TensorView w13_up_scale, TensorView w2,
+                     TensorView w2_scale, TensorView norm_weight, TensorView out,
+                     const u16* residual_ptr, TensorView buffer, TensorView counters,
+                     TensorView scratch, int64_t num_experts, double eps, bool enable_pdl) {
   check_cuda_tensor(hidden_states, "hidden_states");
   check_dtype(hidden_states, dl_bfloat16, "hidden_states");
   check_dtype(topk_ids, dl_int32, "topk_ids");
@@ -202,11 +227,12 @@ void sm90_nvfp4_w4a16_moe_decode_run(TensorView hidden_states, TensorView topk_i
     check_same_device(*t, hidden_states, "sm90_nvfp4_w4a16_moe tensor", "hidden_states");
   }
   const int M = static_cast<int>(hidden_states.size(0));
+  const int topk = static_cast<int>(topk_ids.size(1));
   TVM_FFI_ICHECK_EQ(hidden_states.size(1), kH) << "hidden size of the module";
-  TVM_FFI_ICHECK(topk_ids.size(0) == M && topk_ids.size(1) == kTopKSlots)
-      << "topk_ids must be [num_tokens, 8] (pad smaller top-k with -1)";
-  TVM_FFI_ICHECK(topk_weights.size(0) == M && topk_weights.size(1) == kTopKSlots)
-      << "topk_weights must be [num_tokens, 8]";
+  TVM_FFI_ICHECK(topk_ids.size(0) == M && topk >= 1 && topk <= kTopKSlots)
+      << "topk_ids must be [num_tokens, top_k] with 1 <= top_k <= 8";
+  TVM_FFI_ICHECK(topk_weights.size(0) == M && topk_weights.size(1) == topk)
+      << "topk_weights must match topk_ids shape";
   TVM_FFI_ICHECK(out.size(0) == M && out.size(1) == kH) << "out must be [num_tokens, hidden]";
   TVM_FFI_ICHECK_GE(counters.numel(), dec::kCounterWords) << "counter workspace too small";
   if (M == 0) return;
@@ -244,10 +270,40 @@ void sm90_nvfp4_w4a16_moe_decode_run(TensorView hidden_states, TensorView topk_i
     p.scr = static_cast<float*>(scratch.data_ptr());
     p.gs13_up = static_cast<const float*>(w13_up_scale.data_ptr());
     p.num_experts = static_cast<int>(num_experts);
+    p.topk = topk;
     p.eps = static_cast<float>(eps);
+    p.residual = residual_ptr;
     // programmatic dependent launch only pays off for the short (<= 128 token) launches
     C::launch(p, smem_cfg, sms, enable_pdl && C::Layout::kMaxTokens <= 128, stream);
   });
+}
+
+}  // namespace
+
+void sm90_nvfp4_w4a16_moe_decode_run(TensorView hidden_states, TensorView topk_ids,
+                                     TensorView topk_weights, TensorView w13, TensorView w13_scale,
+                                     TensorView w13_up_scale, TensorView w2, TensorView w2_scale,
+                                     TensorView norm_weight, TensorView out, TensorView buffer,
+                                     TensorView counters, TensorView scratch, int64_t num_experts,
+                                     double eps, bool enable_pdl) {
+  decode_run_impl(hidden_states, topk_ids, topk_weights, w13, w13_scale, w13_up_scale, w2, w2_scale,
+                  norm_weight, out, nullptr, buffer, counters, scratch, num_experts, eps,
+                  enable_pdl);
+}
+
+void sm90_nvfp4_w4a16_moe_decode_run_residual(
+    TensorView hidden_states, TensorView topk_ids, TensorView topk_weights, TensorView w13,
+    TensorView w13_scale, TensorView w13_up_scale, TensorView w2, TensorView w2_scale,
+    TensorView norm_weight, TensorView out, TensorView residual, TensorView buffer,
+    TensorView counters, TensorView scratch, int64_t num_experts, double eps, bool enable_pdl) {
+  check_dtype(residual, dl_bfloat16, "residual");
+  check_contiguous(residual, "residual");
+  check_same_device(residual, hidden_states, "residual", "hidden_states");
+  TVM_FFI_ICHECK(residual.size(0) == hidden_states.size(0) && residual.size(1) == kH)
+      << "residual must be [num_tokens, hidden]";
+  decode_run_impl(hidden_states, topk_ids, topk_weights, w13, w13_scale, w13_up_scale, w2, w2_scale,
+                  norm_weight, out, static_cast<const u16*>(residual.data_ptr()), buffer, counters,
+                  scratch, num_experts, eps, enable_pdl);
 }
 
 }  // namespace sm90_w4a16_moe

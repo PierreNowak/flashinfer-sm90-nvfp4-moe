@@ -93,7 +93,7 @@ void check_expert_params(const TensorView& w13, const TensorView& w13_scale,
   check_dtype(w2_scale, dl_float32, "w2_scale");
   check_dtype(norm_weight, dl_float32, "norm_weight");
   TVM_FFI_ICHECK(num_experts >= 1 && num_experts <= kMaxLocalExperts)
-      << "num_experts must be in [1, 32], got " << num_experts;
+      << "num_experts must be in [1, " << kMaxLocalExperts << "], got " << num_experts;
   TVM_FFI_ICHECK(w13_scale.numel() >= num_experts && w13_up_scale.numel() >= num_experts &&
                  w2_scale.numel() >= num_experts)
       << "global scales must hold num_experts values";
@@ -154,14 +154,12 @@ void sm90_nvfp4_w4a16_moe_prefill_init(TensorView xt, TensorView h, TensorView m
   TVM_FFI_ICHECK(status == cudaSuccess) << "cudaMemcpy failed: " << cudaGetErrorString(status);
 }
 
-void sm90_nvfp4_w4a16_moe_prefill_run(TensorView hidden_states, TensorView topk_ids,
-                                      TensorView topk_weights, TensorView w13, TensorView w13_scale,
-                                      TensorView w13_up_scale, TensorView w2, TensorView w2_scale,
-                                      TensorView norm_weight, TensorView out, TensorView recv,
-                                      TensorView xt, TensorView maps, TensorView rev,
-                                      TensorView unit_counts, TensorView counters,
-                                      int64_t num_experts, int64_t chunk_tokens, double eps,
-                                      bool enable_pdl) {
+static void sm90_nvfp4_w4a16_moe_prefill_run_impl(
+    TensorView hidden_states, TensorView topk_ids, TensorView topk_weights, TensorView w13,
+    TensorView w13_scale, TensorView w13_up_scale, TensorView w2, TensorView w2_scale,
+    TensorView norm_weight, TensorView out, TensorView recv, TensorView xt, TensorView maps,
+    TensorView rev, TensorView unit_counts, TensorView counters, int64_t num_experts,
+    int64_t chunk_tokens, double eps, bool enable_pdl, const u16* residual_ptr) {
   check_cuda_tensor(hidden_states, "hidden_states");
   check_dtype(hidden_states, dl_bfloat16, "hidden_states");
   check_dtype(topk_ids, dl_int32, "topk_ids");
@@ -183,13 +181,22 @@ void sm90_nvfp4_w4a16_moe_prefill_run(TensorView hidden_states, TensorView topk_
     check_same_device(*t, hidden_states, "sm90_nvfp4_w4a16_moe tensor", "hidden_states");
   }
   const int64_t M = hidden_states.size(0);
+#if FI_W4A16_PREFILL_TMA_REDUCE
+  TVM_FFI_ICHECK(kPN) << "FI_W4A16_PREFILL_TMA_REDUCE=1 module must invoke prefill_run_tma_reduce";
+#endif
+  const int topk = static_cast<int>(topk_ids.size(1));
   TVM_FFI_ICHECK_EQ(hidden_states.size(1), kH) << "hidden size of the module";
-  TVM_FFI_ICHECK(topk_ids.size(0) == M && topk_ids.size(1) == kTopKSlots)
-      << "topk_ids must be [num_tokens, 8]";
-  TVM_FFI_ICHECK(topk_weights.size(0) == M && topk_weights.size(1) == kTopKSlots)
-      << "topk_weights must be [num_tokens, 8]";
+  TVM_FFI_ICHECK(topk_ids.size(0) == M && topk >= 1 && topk <= kTopKSlots)
+      << "topk_ids must be [num_tokens, top_k] with 1 <= top_k <= 8";
+  TVM_FFI_ICHECK(topk_weights.size(0) == M && topk_weights.size(1) == topk)
+      << "topk_weights must match topk_ids shape";
   TVM_FFI_ICHECK(out.size(0) == M && out.size(1) == kH);
+#if FI_W4A16_PREFILL_FAST
+  TVM_FFI_ICHECK_GE(recv.numel(), (int64_t)(kPN ? kTopKSlots : topk) * M * kH)
+      << "recv must hold [topk_or_8, M, hidden]";
+#else
   TVM_FFI_ICHECK_GE(recv.numel(), (int64_t)kTopKSlots * M * kH) << "recv must hold [8, M, hidden]";
+#endif
   TVM_FFI_ICHECK(chunk_tokens >= 128 && chunk_tokens % 128 == 0 &&
                  chunk_tokens <= pf::kMaxChunkTokens)
       << "chunk_tokens must be a multiple of 128 in [128, " << pf::kMaxChunkTokens << "]";
@@ -199,7 +206,7 @@ void sm90_nvfp4_w4a16_moe_prefill_run(TensorView hidden_states, TensorView topk_
       << "maps must come from prefill_init";
   TVM_FFI_ICHECK_GE(rev.numel(), (int64_t)(pf::NE + 1) * kTopKSlots * M)
       << "rev must hold (num_local_experts + 1) * 8 * M entries";
-  TVM_FFI_ICHECK_GE(unit_counts.numel(), (M + 127) / 128 * 64);
+  TVM_FFI_ICHECK_GE(unit_counts.numel(), (M + 127) / 128 * pf::kUcntStride);
   TVM_FFI_ICHECK_GE(counters.numel(), (int64_t)pf::kCounterWords);
   TVM_FFI_ICHECK_LT(M, (int64_t)1 << 28) << "token count";
   if (M == 0) return;
@@ -237,11 +244,12 @@ void sm90_nvfp4_w4a16_moe_prefill_run(TensorView hidden_states, TensorView topk_
   p.M = static_cast<int>(M);
   p.cap = static_cast<int>(sm90_nvfp4_w4a16_moe_prefill_slots(chunk_tokens));
   p.ne = static_cast<int>(num_experts);
+  p.topk = topk;
   p.x = static_cast<const u16*>(hidden_states.data_ptr());
   p.recv = static_cast<u16*>(recv.data_ptr());
   // one launch covers the batch: count and list routes in one pass, longer GEMM2 lag
   p.cl = M <= chunk_tokens;
-  p.lag = M <= chunk_tokens ? 16 : 6;
+  p.lag = M <= chunk_tokens ? pf::MAXLAG : 6;
 
   auto kernel = pf::moe_prefill_kernel<Shape>;
   cudaError_t status =
@@ -272,19 +280,213 @@ void sm90_nvfp4_w4a16_moe_prefill_run(TensorView hidden_states, TensorView topk_
         << "sm90_nvfp4_w4a16_moe prefill launch failed: " << cudaGetErrorString(status);
   }
 
-  auto fin = pf::moe_finalize_kernel<kH, kPN>;
-  constexpr int fin_smem = pf::finalize_smem_bytes<kH>();
-  status = cudaFuncSetAttribute(fin, cudaFuncAttributeMaxDynamicSharedMemorySize, fin_smem);
-  TVM_FFI_ICHECK(status == cudaSuccess)
-      << "cudaFuncSetAttribute failed: " << cudaGetErrorString(status);
-  const int fin_grid = static_cast<int>(std::min<int64_t>(M, 2 * num_sms(device)));
-  pf::moe_finalize_kernel<kH, kPN><<<fin_grid, 256, fin_smem, stream>>>(
-      static_cast<const u16*>(recv.data_ptr()), static_cast<const int*>(topk_ids.data_ptr()),
-      static_cast<const float*>(topk_weights.data_ptr()), static_cast<u16*>(out.data_ptr()),
-      static_cast<int>(M), static_cast<int>(num_experts), static_cast<float>(eps));
+#if FI_W4A16_PREFILL_FAST
+  if constexpr (!kPN) {
+    constexpr int kCtasPerRow = (kH / 8 + 255) / 256;
+    const int fin_grid = static_cast<int>(M * kCtasPerRow);
+    if (residual_ptr != nullptr) {
+      if (topk == 4) {
+        pf::moe_finalize_fast_kernel<kH, 4, true><<<fin_grid, 256, 0, stream>>>(
+            static_cast<const u16*>(recv.data_ptr()), static_cast<const int*>(topk_ids.data_ptr()),
+            static_cast<const float*>(topk_weights.data_ptr()), static_cast<u16*>(out.data_ptr()),
+            static_cast<int>(M), static_cast<int>(num_experts), topk, residual_ptr);
+      } else {
+        pf::moe_finalize_fast_kernel<kH, 0, true><<<fin_grid, 256, 0, stream>>>(
+            static_cast<const u16*>(recv.data_ptr()), static_cast<const int*>(topk_ids.data_ptr()),
+            static_cast<const float*>(topk_weights.data_ptr()), static_cast<u16*>(out.data_ptr()),
+            static_cast<int>(M), static_cast<int>(num_experts), topk, residual_ptr);
+      }
+    } else if (topk == 4) {
+      pf::moe_finalize_fast_kernel<kH, 4, false><<<fin_grid, 256, 0, stream>>>(
+          static_cast<const u16*>(recv.data_ptr()), static_cast<const int*>(topk_ids.data_ptr()),
+          static_cast<const float*>(topk_weights.data_ptr()), static_cast<u16*>(out.data_ptr()),
+          static_cast<int>(M), static_cast<int>(num_experts), topk);
+    } else {
+      pf::moe_finalize_fast_kernel<kH, 0, false><<<fin_grid, 256, 0, stream>>>(
+          static_cast<const u16*>(recv.data_ptr()), static_cast<const int*>(topk_ids.data_ptr()),
+          static_cast<const float*>(topk_weights.data_ptr()), static_cast<u16*>(out.data_ptr()),
+          static_cast<int>(M), static_cast<int>(num_experts), topk);
+    }
+  } else
+#endif
+  {
+    auto fin = pf::moe_finalize_kernel<kH, kPN>;
+    constexpr int fin_smem = pf::finalize_smem_bytes<kH>();
+    status = cudaFuncSetAttribute(fin, cudaFuncAttributeMaxDynamicSharedMemorySize, fin_smem);
+    TVM_FFI_ICHECK(status == cudaSuccess)
+        << "cudaFuncSetAttribute failed: " << cudaGetErrorString(status);
+    const int fin_grid = static_cast<int>(std::min<int64_t>(M, 2 * num_sms(device)));
+    pf::moe_finalize_kernel<kH, kPN><<<fin_grid, 256, fin_smem, stream>>>(
+        static_cast<const u16*>(recv.data_ptr()), static_cast<const int*>(topk_ids.data_ptr()),
+        static_cast<const float*>(topk_weights.data_ptr()), static_cast<u16*>(out.data_ptr()),
+        static_cast<int>(M), static_cast<int>(num_experts), topk, static_cast<float>(eps));
+  }
   status = cudaGetLastError();
   TVM_FFI_ICHECK(status == cudaSuccess)
       << "sm90_nvfp4_w4a16_moe finalize launch failed: " << cudaGetErrorString(status);
+}
+
+void sm90_nvfp4_w4a16_moe_prefill_run(TensorView hidden_states, TensorView topk_ids,
+                                      TensorView topk_weights, TensorView w13, TensorView w13_scale,
+                                      TensorView w13_up_scale, TensorView w2, TensorView w2_scale,
+                                      TensorView norm_weight, TensorView out, TensorView recv,
+                                      TensorView xt, TensorView maps, TensorView rev,
+                                      TensorView unit_counts, TensorView counters,
+                                      int64_t num_experts, int64_t chunk_tokens, double eps,
+                                      bool enable_pdl) {
+  sm90_nvfp4_w4a16_moe_prefill_run_impl(hidden_states, topk_ids, topk_weights, w13, w13_scale,
+                                        w13_up_scale, w2, w2_scale, norm_weight, out, recv, xt,
+                                        maps, rev, unit_counts, counters, num_experts, chunk_tokens,
+                                        eps, enable_pdl, nullptr);
+}
+
+// TMA-Reduce prefill runner: eliminates recv [topk, M, H] and moe_finalize_fast_kernel.
+// init_mode:
+//   0 = zero-initialize `out` via cudaMemsetAsync before prefill
+//   1 = copy `residual` -> `out` via cudaMemcpyAsync before prefill
+//   2 = `out` is already pre-seeded (e.g., shared_experts.down_proj -> mc_out), skip init!
+void sm90_nvfp4_w4a16_moe_prefill_run_tma_reduce(
+    TensorView hidden_states, TensorView topk_ids, TensorView topk_weights, TensorView w13,
+    TensorView w13_scale, TensorView w13_up_scale, TensorView w2, TensorView w2_scale,
+    TensorView norm_weight, TensorView out, TensorView residual, TensorView row_tw, TensorView xt,
+    TensorView maps, TensorView rev, TensorView unit_counts, TensorView counters,
+    int64_t num_experts, int64_t chunk_tokens, double eps, bool enable_pdl, int64_t init_mode) {
+  TVM_FFI_ICHECK(!kPN) << "sm90_nvfp4_w4a16_moe TMA-Reduce requires post_norm=False";
+  check_cuda_tensor(hidden_states, "hidden_states");
+  check_dtype(hidden_states, dl_bfloat16, "hidden_states");
+  check_dtype(topk_ids, dl_int32, "topk_ids");
+  check_dtype(topk_weights, dl_float32, "topk_weights");
+  check_dtype(w13, dl_uint8, "w13");
+  check_dtype(w2, dl_uint8, "w2");
+  check_dtype(out, dl_bfloat16, "out");
+  check_dtype(residual, dl_bfloat16, "residual");
+  check_dtype(row_tw, dl_float32, "row_tw");
+  check_dtype(counters, dl_int32, "counters");
+  check_dtype(xt, dl_bfloat16, "xt");
+  check_dtype(maps, dl_uint8, "maps");
+  check_dtype(rev, dl_int32, "rev");
+  check_dtype(unit_counts, dl_int32, "unit_counts");
+  check_expert_params(w13, w13_scale, w13_up_scale, w2, w2_scale, norm_weight, num_experts);
+  for (const TensorView* t :
+       {&hidden_states, &topk_ids, &topk_weights, &w13, &w13_scale, &w13_up_scale, &w2, &w2_scale,
+        &norm_weight, &out, &residual, &row_tw, &xt, &maps, &rev, &unit_counts, &counters}) {
+    check_contiguous(*t, "sm90_nvfp4_w4a16_moe tma_reduce tensor");
+    check_same_device(*t, hidden_states, "sm90_nvfp4_w4a16_moe tma_reduce tensor", "hidden_states");
+  }
+  const int64_t M = hidden_states.size(0);
+  const int topk = static_cast<int>(topk_ids.size(1));
+  TVM_FFI_ICHECK_EQ(hidden_states.size(1), kH) << "hidden size of the module";
+  TVM_FFI_ICHECK(topk_ids.size(0) == M && topk >= 1 && topk <= kTopKSlots)
+      << "topk_ids must be [num_tokens, top_k] with 1 <= top_k <= 8";
+  TVM_FFI_ICHECK(topk_weights.size(0) == M && topk_weights.size(1) == topk)
+      << "topk_weights must match topk_ids shape";
+  TVM_FFI_ICHECK(out.size(0) == M && out.size(1) == kH);
+  TVM_FFI_ICHECK_EQ(reinterpret_cast<uintptr_t>(out.data_ptr()) % 16, 0u)
+      << "out must be 16-byte aligned for Hopper cp.reduce.async.bulk";
+  if (init_mode == 1) {
+    TVM_FFI_ICHECK(residual.size(0) == M && residual.size(1) == kH)
+        << "residual must match [num_tokens, hidden] when init_mode == 1";
+  }
+  TVM_FFI_ICHECK(chunk_tokens >= 128 && chunk_tokens % 128 == 0 &&
+                 chunk_tokens <= pf::kMaxChunkTokens)
+      << "chunk_tokens must be a multiple of 128 in [128, " << pf::kMaxChunkTokens << "]";
+  const int64_t cap = sm90_nvfp4_w4a16_moe_prefill_slots(chunk_tokens);
+  TVM_FFI_ICHECK(xt.size(1) == kH && xt.size(0) >= cap)
+      << "xt must be [slots, hidden] with the rows the chunk needs";
+  TVM_FFI_ICHECK_GE(row_tw.numel(), cap) << "row_tw must hold at least prefill slots FP32 entries";
+  TVM_FFI_ICHECK_GE(maps.numel(), (int64_t)(kNumMaps * sizeof(pf::Tmap)))
+      << "maps must come from prefill_init";
+  TVM_FFI_ICHECK_GE(rev.numel(), (int64_t)(pf::NE + 1) * kTopKSlots * M)
+      << "rev must hold (num_local_experts + 1) * 8 * M entries";
+  TVM_FFI_ICHECK_GE(unit_counts.numel(), (M + 127) / 128 * pf::kUcntStride);
+  TVM_FFI_ICHECK_GE(counters.numel(), (int64_t)pf::kCounterWords);
+  TVM_FFI_ICHECK_LT(M, (int64_t)1 << 28) << "token count";
+  if (M == 0) return;
+  const int device = hidden_states.device().device_id;
+  const int grid = num_sms(device) & ~1;
+  cudaStream_t stream = get_stream(hidden_states.device());
+
+  cudaError_t status = cudaSuccess;
+  if (init_mode == 0) {
+    status = cudaMemsetAsync(out.data_ptr(), 0, static_cast<size_t>(M) * kH * 2, stream);
+    TVM_FFI_ICHECK(status == cudaSuccess)
+        << "cudaMemsetAsync (tma_reduce out) failed: " << cudaGetErrorString(status);
+  } else if (init_mode == 1) {
+    if (out.data_ptr() != residual.data_ptr()) {
+      status = cudaMemcpyAsync(out.data_ptr(), residual.data_ptr(),
+                               static_cast<size_t>(M) * kH * 2, cudaMemcpyDeviceToDevice, stream);
+      TVM_FFI_ICHECK(status == cudaSuccess)
+          << "cudaMemcpyAsync (tma_reduce residual->out) failed: " << cudaGetErrorString(status);
+    }
+  } else {
+    TVM_FFI_ICHECK_EQ(init_mode, 2) << "init_mode must be 0 (zero), 1 (copy residual), or 2 (keep)";
+  }
+
+  pf::Params p;
+  std::memset(&p, 0, sizeof(p));
+  const int64_t nb13 = w13.numel() / kWeightBlockBytes, nb2 = w2.numel() / kWeightBlockBytes;
+  const int kb_rg[3][2] = {{1, 8}, {1, 16}, {2, 16}};
+  for (int v = 0; v < 3; ++v) {
+    encode_weight_map(reinterpret_cast<CUtensorMap*>(&p.wm[2 * v]), w13.data_ptr(), nb13,
+                      kb_rg[v][0], kb_rg[v][1]);
+    encode_weight_map(reinterpret_cast<CUtensorMap*>(&p.wm[2 * v + 1]), w2.data_ptr(), nb2,
+                      kb_rg[v][0], kb_rg[v][1]);
+  }
+  const pf::Tmap* mp = static_cast<const pf::Tmap*>(maps.data_ptr());
+  p.tx2 = mp + kMapTx2;
+  p.th = mp + kMapTh;
+  p.th2 = mp + kMapTh2;
+  p.txh = mp + kMapTxh;
+  p.thh = mp + kMapThh;
+  p.ids = static_cast<const int*>(topk_ids.data_ptr());
+  p.w13 = static_cast<const u8*>(w13.data_ptr());
+  p.w2 = static_cast<const u8*>(w2.data_ptr());
+  p.gs13 = static_cast<const float*>(w13_scale.data_ptr());
+  p.gs13_up = static_cast<const float*>(w13_up_scale.data_ptr());
+  p.gs2 = static_cast<const float*>(w2_scale.data_ptr());
+  p.nw = static_cast<const float*>(norm_weight.data_ptr());
+  p.xt = static_cast<u16*>(xt.data_ptr());
+  p.ctr = static_cast<int*>(counters.data_ptr());
+  p.rev = static_cast<int*>(rev.data_ptr());
+  p.ucnt = static_cast<int*>(unit_counts.data_ptr());
+  p.M = static_cast<int>(M);
+  p.cap = static_cast<int>(cap);
+  p.ne = static_cast<int>(num_experts);
+  p.topk = topk;
+  p.x = static_cast<const u16*>(hidden_states.data_ptr());
+  p.recv = nullptr;
+  p.tw = static_cast<const float*>(topk_weights.data_ptr());
+  p.row_tw = static_cast<float*>(row_tw.data_ptr());
+  p.out = static_cast<u16*>(out.data_ptr());
+  p.cl = M <= chunk_tokens;
+  p.lag = M <= chunk_tokens ? pf::MAXLAG : 6;
+  (void)eps;
+
+  auto kernel = pf::moe_prefill_kernel<Shape>;
+  status = cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, pf::kSmemBytes);
+  TVM_FFI_ICHECK(status == cudaSuccess)
+      << "cudaFuncSetAttribute (tma_reduce) failed: " << cudaGetErrorString(status);
+  cudaLaunchConfig_t config{};
+  cudaLaunchAttribute attrs[2];
+  config.gridDim = dim3(grid);
+  config.blockDim = dim3(384);
+  config.dynamicSmemBytes = pf::kSmemBytes;
+  config.stream = stream;
+  attrs[0].id = cudaLaunchAttributeClusterDimension;
+  attrs[0].val.clusterDim.x = 2;
+  attrs[0].val.clusterDim.y = 1;
+  attrs[0].val.clusterDim.z = 1;
+  attrs[1].id = cudaLaunchAttributeProgrammaticStreamSerialization;
+  attrs[1].val.programmaticStreamSerializationAllowed = 1;
+  config.attrs = attrs;
+  const int64_t launches = (M + chunk_tokens - 1) / chunk_tokens;
+  for (int64_t i = 0; i < launches; ++i) {
+    p.first = i == 0;
+    config.numAttrs = (enable_pdl && i > 0) ? 2 : 1;
+    status = cudaLaunchKernelEx(&config, kernel, p);
+    TVM_FFI_ICHECK(status == cudaSuccess)
+        << "sm90_nvfp4_w4a16_moe prefill tma_reduce launch failed: " << cudaGetErrorString(status);
+  }
 }
 
 }  // namespace sm90_w4a16_moe

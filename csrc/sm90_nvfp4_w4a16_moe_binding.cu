@@ -27,6 +27,11 @@ void sm90_nvfp4_w4a16_moe_decode_run(TensorView hidden_states, TensorView topk_i
                                      TensorView norm_weight, TensorView out, TensorView buffer,
                                      TensorView counters, TensorView scratch, int64_t num_experts,
                                      double eps, bool enable_pdl);
+void sm90_nvfp4_w4a16_moe_decode_run_residual(
+    TensorView hidden_states, TensorView topk_ids, TensorView topk_weights, TensorView w13,
+    TensorView w13_scale, TensorView w13_up_scale, TensorView w2, TensorView w2_scale,
+    TensorView norm_weight, TensorView out, TensorView residual, TensorView buffer,
+    TensorView counters, TensorView scratch, int64_t num_experts, double eps, bool enable_pdl);
 
 int64_t sm90_nvfp4_w4a16_moe_prefill_counter_words();
 int64_t sm90_nvfp4_w4a16_moe_prefill_map_bytes();
@@ -40,6 +45,12 @@ void sm90_nvfp4_w4a16_moe_prefill_run(TensorView hidden_states, TensorView topk_
                                       TensorView unit_counts, TensorView counters,
                                       int64_t num_experts, int64_t chunk_tokens, double eps,
                                       bool enable_pdl);
+void sm90_nvfp4_w4a16_moe_prefill_run_tma_reduce(
+    TensorView hidden_states, TensorView topk_ids, TensorView topk_weights, TensorView w13,
+    TensorView w13_scale, TensorView w13_up_scale, TensorView w2, TensorView w2_scale,
+    TensorView norm_weight, TensorView out, TensorView residual, TensorView row_tw, TensorView xt,
+    TensorView maps, TensorView rev, TensorView unit_counts, TensorView counters,
+    int64_t num_experts, int64_t chunk_tokens, double eps, bool enable_pdl, int64_t init_mode);
 
 }  // namespace sm90_w4a16_moe
 }  // namespace flashinfer
@@ -50,8 +61,11 @@ TVM_FFI_DLL_EXPORT_TYPED_FUNC(decode_buffer_bytes, sm90_nvfp4_w4a16_moe_decode_b
 TVM_FFI_DLL_EXPORT_TYPED_FUNC(decode_counter_words, sm90_nvfp4_w4a16_moe_decode_counter_words);
 TVM_FFI_DLL_EXPORT_TYPED_FUNC(decode_scratch_bytes, sm90_nvfp4_w4a16_moe_decode_scratch_bytes);
 TVM_FFI_DLL_EXPORT_TYPED_FUNC(decode_run, sm90_nvfp4_w4a16_moe_decode_run);
+TVM_FFI_DLL_EXPORT_TYPED_FUNC(decode_run_residual, sm90_nvfp4_w4a16_moe_decode_run_residual);
 TVM_FFI_DLL_EXPORT_TYPED_FUNC(prefill_counter_words, sm90_nvfp4_w4a16_moe_prefill_counter_words);
 TVM_FFI_DLL_EXPORT_TYPED_FUNC(prefill_map_bytes, sm90_nvfp4_w4a16_moe_prefill_map_bytes);
 TVM_FFI_DLL_EXPORT_TYPED_FUNC(prefill_slots, sm90_nvfp4_w4a16_moe_prefill_slots);
 TVM_FFI_DLL_EXPORT_TYPED_FUNC(prefill_init, sm90_nvfp4_w4a16_moe_prefill_init);
 TVM_FFI_DLL_EXPORT_TYPED_FUNC(prefill_run, sm90_nvfp4_w4a16_moe_prefill_run);
+TVM_FFI_DLL_EXPORT_TYPED_FUNC(prefill_run_tma_reduce,
+                              sm90_nvfp4_w4a16_moe_prefill_run_tma_reduce);

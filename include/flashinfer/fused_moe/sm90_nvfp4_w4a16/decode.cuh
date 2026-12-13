@@ -60,32 +60,88 @@ struct __align__(16) StageInfo {
   int item, phase, tile, rb, ks, st, last, n, p0, e, pad0, pad1;
 };
 
-// Tile order of a lane's expert: count `key` descending, ties by lane (key < 2^(nb + 1)).
-DEVI int key_rank(int key, int nb) {
-  u32 gtm = 0u, eqm = ~0u;
+// Tile order of a lane's experts across kExpGroups: count `c[g]` descending, ties by expert id.
+// Uses 55 words of shared scratch `Bsm` (11 bits x kExpGroups) for cross-group ballots.
+DEVI void key_rank_groups(const int (&c)[kExpGroups], int nb, int lane, u32* Bsm,
+                          int (&rank)[kExpGroups]) {
   for (int b = nb; b >= 0; --b) {
-    const bool one = (key >> b) & 1;
-    const u32 B = ballot(one);
-    if (one)
-      eqm &= B;
-    else {
-      gtm |= eqm & B;
-      eqm &= ~B;
+#pragma unroll
+    for (int h = 0; h < kExpGroups; ++h) {
+      const u32 B = ballot((c[h] >> b) & 1);
+      if (lane == 0) Bsm[b * kExpGroups + h] = B;
     }
   }
-  return __popc(gtm) + __popc(eqm & ((1u << (threadIdx.x & 31)) - 1u));
+  __syncwarp();
+#pragma unroll
+  for (int g = 0; g < kExpGroups; ++g) {
+    u32 gtm[kExpGroups], eqm[kExpGroups];
+#pragma unroll
+    for (int h = 0; h < kExpGroups; ++h) {
+      gtm[h] = 0u;
+      eqm[h] = ~0u;
+    }
+    const int cg = c[g];
+    for (int b = nb; b >= 0; --b) {
+      const bool one = (cg >> b) & 1;
+#pragma unroll
+      for (int h = 0; h < kExpGroups; ++h) {
+        const u32 B = Bsm[b * kExpGroups + h];
+        if (one) {
+          eqm[h] &= B;
+        } else {
+          gtm[h] |= eqm[h] & B;
+          eqm[h] &= ~B;
+        }
+      }
+    }
+    int r = 0;
+#pragma unroll
+    for (int h = 0; h < kExpGroups; ++h) {
+      r += __popc(gtm[h]);
+      if (h < g)
+        r += __popc(eqm[h]);
+      else if (h == g)
+        r += __popc(eqm[h] & ((1u << lane) - 1u));
+    }
+    rank[g] = r;
+  }
+  __syncwarp();
 }
-// Alternate heavy and light experts, except the 5 lightest (c = this lane's route count).
-DEVI int mix_rank(int rank, int c) {
-  const int nz = __popc(ballot(c > 0)), m = nz - min(5, nz);
+// Alternate heavy and light experts, except the 5 lightest (nz = total active experts).
+DEVI int mix_rank_nz(int rank, int nz) {
+  const int m = nz - min(5, nz);
   return rank >= m ? rank : rank < (m + 1) / 2 ? 2 * rank : 2 * (m - 1 - rank) + 1;
 }
-#define LD_IDS(ids, t, v0, v1)             \
-  {                                        \
-    v0 = AS(const int4, ids)[(t) * 2];     \
-    v1 = AS(const int4, ids)[(t) * 2 + 1]; \
+struct Id8 {
+  int v[8];
+};
+DEVI Id8 ld_ids_k(const int* ids, int t, int topk) {
+  Id8 r;
+  if (topk == 8) {
+    const int4 v0 = AS(const int4, ids)[t * 2];
+    const int4 v1 = AS(const int4, ids)[t * 2 + 1];
+    r.v[0] = v0.x;
+    r.v[1] = v0.y;
+    r.v[2] = v0.z;
+    r.v[3] = v0.w;
+    r.v[4] = v1.x;
+    r.v[5] = v1.y;
+    r.v[6] = v1.z;
+    r.v[7] = v1.w;
+  } else if (topk == 4) {
+    const int4 v0 = AS(const int4, ids)[t];
+    r.v[0] = v0.x;
+    r.v[1] = v0.y;
+    r.v[2] = v0.z;
+    r.v[3] = v0.w;
+    r.v[4] = r.v[5] = r.v[6] = r.v[7] = -1;
+  } else {
+    const int* p = ids + (size_t)t * topk;
+#pragma unroll
+    for (int j = 0; j < 8; ++j) r.v[j] = j < topk ? p[j] : -1;
   }
-#define EV8(v0, v1) {v0.x, v0.y, v0.z, v0.w, v1.x, v1.y, v1.z, v1.w}
+  return r;
+}
 DEVI void mbar_arrive_n(u32 bar, u32 n) {
   asm volatile("mbarrier.arrive.shared::cta.b64 _, [%0], %1;" ::"r"(bar), "r"(n) : "memory");
 }
@@ -293,23 +349,25 @@ struct DsCarry {
   u32 A[2][4][4];
   uint4 b[NTL][2];
 };
-template <int SPL, int NT, int NTL>
-DEVI void ds_cmma(float (&acc)[2][NT][4], float (&acc2)[2][NT][4], const DsCarry<NTL>& c) {
+template <int SPL, int NT, int NT2, int NTL>
+DEVI void ds_cmma(float (&acc)[2][NT][4], float (&acc2)[2][NT2][4], const DsCarry<NTL>& c) {
+  static_assert(NTL <= NT2, "acc2 overflow");
   for (int nt = 0; nt < NTL; ++nt)
     for (int jj = 2; jj < 4; ++jj)
       for (int r = 0; r < 2; ++r)
         mma_x(SPL && (jj & 1) ? acc2[r][nt] : acc[r][nt], c.A[r][jj], c.b[nt], jj);
 }
 // last chunk's jj 2..3 MMAs are deferred (cr) to the next stage / ds_flush
-template <int SPL, int NT, int NTL>
-DEVI void stage_ds(float (&acc)[2][NT][4], float (&acc2)[2][NT][4], const u8* wbase, const u8* sclb,
-                   const u8* xbase, int XP, DsCarry<NTL>& cr, int ew) {
+template <int SPL, int NT, int NT2, int NTL>
+DEVI void stage_ds(float (&acc)[2][NT][4], float (&acc2)[2][NT2][4], const u8* wbase,
+                   const u8* sclb, const u8* xbase, int XP, DsCarry<NTL>& cr, int ew) {
+  static_assert(NTL <= NT2, "acc2 overflow");
   uint4 qw[2][4];
   u32 R6[8];
   ld_stage(wbase, sclb, qw, R6);
   uint4 bx[4][NTL][2];
   for (int nt = 0; nt < NTL; ++nt) ld_x(bx[0][nt], xbase + nt * 8 * XP);
-  ds_cmma<SPL, NT, NTL>(acc, acc2, cr);
+  ds_cmma<SPL, NT, NT2, NTL>(acc, acc2, cr);
   u32 A[4][2][4][4];
   for (int kk = 0; kk < 4; ++kk) {
     if (kk < 3)
@@ -332,9 +390,10 @@ DEVI void stage_ds(float (&acc)[2][NT][4], float (&acc2)[2][NT][4], const u8* wb
 __host__ __device__ constexpr int ds_code(int rw, int k, int mw) {
   return rw == 8 && !(mw == 1 && k == 1) ? k : 0;
 }
-template <int C, int NT, int NTL>
-DEVI void ds_flush(float (&acc)[2][NT][4], float (&acc2)[2][NT][4], const DsCarry<NTL>& cr) {
-  ds_cmma<C == 2, NT, NTL>(acc, acc2, cr);
+template <int C, int NT, int NT2, int NTL>
+DEVI void ds_flush(float (&acc)[2][NT][4], float (&acc2)[2][NT2][4], const DsCarry<NTL>& cr) {
+  static_assert(NTL <= NT2, "acc2 overflow");
+  ds_cmma<C == 2, NT, NT2, NTL>(acc, acc2, cr);
   if constexpr (C == 2)
     for (int a = 0; a < 2; ++a)
       for (int b = 0; b < NTL; ++b)
@@ -401,8 +460,10 @@ struct Params {
   u16* yh;               // workspace: full-K down rows (BF16)
   float* scr;            // workspace: per-CTA epilogue spill
   const float* gs13_up;  // [E] up global scale
-  int num_experts;       // <= 32
+  int num_experts;       // <= kMaxLocalExperts (160)
+  int topk;              // 1 <= topk <= 8 (native, no host pad needed)
   float eps;             // post-norm epsilon (kPostNorm only)
+  const u16* residual;   // optional [M, kHidden] BF16 residual (nullable, in-place safe with out)
 };
 
 DEVI void st_bf4(u16* p, float4 v) { *AS(uint2, p) = make_uint2(bf2(v.x, v.y), bf2(v.z, v.w)); }
@@ -434,23 +495,33 @@ __device__ __noinline__ void wp32_fst(const u32* bm, const u32* w13, const u16* 
                                       int wb, int sb, int srg, int rgs, int xp, int cmax) {
   constexpr int kNkc1 = kHidden / 256, kNrg1 = 2 * kInter / 16;
   const int lane = threadIdx.x & 31;
-  const u32 bml = bm[lane];
-  const int c = __popc(bml);
+  u32 bml[kExpGroups];
+  int key[kExpGroups];
+#pragma unroll
+  for (int g = 0; g < kExpGroups; ++g) {
+    const int e = g * 32 + lane;
+    bml[g] = bm[e];
+    const int c = __popc(bml[g]);
+    key[g] = c > 0 ? (c << 8) | (255 - e) : -1;
+  }
   const int tile0 = item / nrb1, rb0 = item - tile0 * nrb1;
-  int key = c > 0 ? (c << 5) | (31 - lane) : -1;
   int p0 = 0, mx = -1;
 #pragma unroll 1
   for (int k = 0; k <= tile0; ++k) {
-    mx = __reduce_max_sync(~0u, key);
+    int lmax = -1;
+#pragma unroll
+    for (int g = 0; g < kExpGroups; ++g) lmax = max(lmax, key[g]);
+    mx = __reduce_max_sync(~0u, lmax);
     if (mx < 0) break;
     if (k < tile0) {
-      p0 += mx >> 5;
-      if (lane == 31 - (mx & 31)) key = -1;
+      p0 += mx >> 8;
+      const int ew = 255 - (mx & 255);
+      if (lane == (ew & 31)) key[ew >> 5] = -1;
     }
   }
-  if (mx < 0 || (mx >> 5) > cmax) return;
-  const int e0 = 31 - (mx & 31);
-  const u32 bme = shfl(bml, e0);
+  if (mx < 0 || (mx >> 8) > cmax) return;
+  const int e0 = 255 - (mx & 255);
+  const u32 bme = shfl(bml[e0 >> 5], e0 & 31);
   const int n = __popc(bme);
   const int r = (lane < M && ((bme >> lane) & 1u)) ? __popc(bme & ((1u << lane) - 1u)) : -1;
   const u64 polw = policy_evict_first(), polx = policy_evict_last();
@@ -497,12 +568,18 @@ struct DecodeLayout {
   static constexpr int XB = HB ? 16 * XP : T * XP;
   static constexpr int STAGE =
       HASWG ? (WB + SB + XB + 1023) / 1024 * 1024 : (WB + SB + XB + 127) / 128 * 128;
-  static constexpr int WPA_BUFB = NT == 4 ? (MW == 1 ? 16384 : 15360) : (MW <= 8 ? 13312 : 0);
+  static constexpr int HDR_BYTES = 1152;
   static constexpr int MAXP = MW * 32 * kTopKSlots, MAXT = kMaxLocalExperts + MAXP / T;
   static constexpr bool PAIRS = HB || NT < 8;
   static constexpr int ROUTE_BYTES =
-      (32 * MW * 8 + MAXT * 16 + MAXP * (PAIRS ? 3 : 1) + 127) / 128 * 128;
-  static constexpr int STB = (1024 + ROUTE_BYTES + 1023) / 1024 * 1024;
+      (kMaxLocalExperts * MW * 6 + MAXT * 8 + MAXP * (PAIRS ? 3 : 1) + 127) / 128 * 128;
+  static constexpr int STB = (HDR_BYTES + ROUTE_BYTES + 1023) / 1024 * 1024;
+  static constexpr int WPA_BUFB_DESIRED =
+      NT == 4 ? (MW == 1 ? 16384 : 15360) : (MW <= 8 ? 13312 : 0);
+  static constexpr int WPA_AVAIL = ((232448 - STB - NS * STAGE) / 1024) * 1024;
+  static constexpr int WPA_BUFB =
+      WPA_BUFB_DESIRED == 0 ? 0 : (WPA_AVAIL < WPA_BUFB_DESIRED ? WPA_AVAIL : WPA_BUFB_DESIRED);
+  static_assert(WPA_BUFB_DESIRED == 0 || WPA_BUFB >= 4096, "WPA_BUFB too small");
   static constexpr int kSmemBytes = STB + NS * STAGE + WPA_BUFB;
   static constexpr int kMaxTokens = 32 * MW;
 };
@@ -515,11 +592,18 @@ struct DecodeLayout {
 template <int kHidden, int kInter, int RW, int NS>
 struct DecodeSplit {
   static constexpr int KW = 8 / RW;
+#if FI_W4A16_DECODE_FAST
+  static constexpr bool kOddK2 = (kInter / 256) % KW != 0;
+  static constexpr int ST1X = kHidden / 256 / KW, ST1H = (kInter / 256 + KW - 1) / KW;
+#else
+  static constexpr bool kOddK2 = false;
   static constexpr int ST1X = kHidden / 256 / KW, ST1H = kInter / 256 / KW;
+#endif
   static constexpr int KSX0 = RW == 4 ? 2 : 4;
-  static constexpr int KSX = (ST1H % KSX0 == 0 && ST1H / KSX0 >= NS) ? KSX0
-                             : (ST1H % 2 == 0 && ST1H / 2 >= NS)     ? 2
-                                                                     : 1;
+  static constexpr int KSX = kOddK2                                  ? 1
+                             : (ST1H % KSX0 == 0 && ST1H / KSX0 >= NS) ? KSX0
+                             : (ST1H % 2 == 0 && ST1H / 2 >= NS)       ? 2
+                                                                       : 1;
   static constexpr int STX = ST1H / KSX;
 };
 
@@ -541,7 +625,11 @@ DEVI void moe_body(const Params& P) {
   static_assert(kHidden / 256 <= 32 && kInter / 256 <= 32, "hidden / intermediate <= 8192");
   constexpr int KW = L::KW;
   constexpr bool HB = L::HB;
+#if FI_W4A16_DECODE_FAST
+  constexpr bool WSC = KW == 1;
+#else
   constexpr bool WSC = KW == 1 && !(NT == 4 && MW == 1);
+#endif
   constexpr bool LEANC = WSC;
   constexpr bool IT2K = NT == 4 && MW == 1;
   constexpr int RB = L::RB, RGS = L::RGS, KST = L::KST, T = L::T, XP = L::XP, WB = L::WB;
@@ -549,7 +637,7 @@ DEVI void moe_body(const Params& P) {
   constexpr bool HASWG = L::HASWG;
   constexpr int SRG = L::SRG, SB = L::SB;
   constexpr bool GNEW = !HB && NT >= 8, BMT = GNEW && MW >= 16, CEPI = BMT;
-#define BMI(e, w) (BMT ? (w) * 32 + (e) : (e) * MW + (w))
+#define BMI(e, w) (BMT ? (w) * kMaxLocalExperts + (e) : (e) * MW + (w))
   constexpr int GHC = MW > 8 ? 4 : 1, GUPT = (8 * NT + GHC - 1) / GHC;
   constexpr int STAGE = L::STAGE;
   constexpr int IT2XOFF = WB + SB + 8 * XP;
@@ -560,7 +648,13 @@ DEVI void moe_body(const Params& P) {
   constexpr int kNkc1 = kHidden / 256, kNkc2 = kInter / 256;
   constexpr int kNrg1 = 2 * kInter / 16, kNrg2 = kHidden / 16;
   constexpr int NRB1 = 2 * kInter / RB, NRB2 = kHidden / RB;
+#if FI_W4A16_DECODE_FAST
+  static_assert(kNkc1 % KW == 0 && (kNkc2 % KW == 0 || HB), "K chunks per stage");
+  constexpr bool kOddK2 = HB && (kNkc2 % KW != 0);
+#else
   static_assert(kNkc1 % KW == 0 && kNkc2 % KW == 0, "K chunks per stage");
+  constexpr bool kOddK2 = false;
+#endif
   // Stages per item: phase 1 (K = hidden), phase 2 full K (K = intermediate), phase 2 split.
   using SPL = DecodeSplit<kHidden, kInter, RW, NS>;
   constexpr int ST1X = SPL::ST1X, ST1H = SPL::ST1H, KSX = SPL::KSX, STX = SPL::STX;
@@ -577,21 +671,20 @@ DEVI void moe_body(const Params& P) {
   StageInfo* info = AS(StageInfo, smem + 128);
   int2* sinfo = AS(int2, smem + 320);
   int* scal = AS(int, smem + 352);
-  int* ftile = AS(int, smem + 416);
-  int* off = AS(int, smem + 544);
-  const u32 rdy = smem_u32(smem + 672);
-  const u32 rtd = smem_u32(smem + 688);
-  const u32 plr = smem_u32(smem + 752);
-  const u32 eis = smem_u32(smem + 696);
-  float* gsm = AS(float, smem + 768);
-  u64* aq_full = AS(u64, smem + 704);
-  int* aq_slot = AS(int, smem + 736);
-  u32* bm = AS(u32, smem + 1024);
-  int* wpre = AS(int, bm + 32 * MW);
-  int4* tiles = AS(int4, wpre + 32 * MW);
+  const u32 rdy = smem_u32(smem + 416);
+  const u32 rtd = smem_u32(smem + 424);
+  const u32 eis = smem_u32(smem + 432);
+  const u32 plr = smem_u32(smem + 440);
+  u64* aq_full = AS(u64, smem + 448);
+  int* aq_slot = AS(int, smem + 480);
+  u16* ftile = AS(u16, smem + 512);
+  u16* off = AS(u16, smem + 832);
+  u32* bm = AS(u32, smem + 1152);
+  u16* wpre = AS(u16, bm + kMaxLocalExperts * MW);
+  ushort4* tiles = AS(ushort4, wpre + kMaxLocalExperts * MW);
   constexpr bool PAIRS = L::PAIRS;
   u16* pair_tok = AS(u16, tiles + MAXT);
-  signed char* lid = AS(signed char, pair_tok + (PAIRS ? MAXP : 0));
+  u8* lid = AS(u8, pair_tok + (PAIRS ? MAXP : 0));
   constexpr int STB = L::STB;
   u8* stages = smem + STB;
   const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
@@ -603,24 +696,24 @@ DEVI void moe_body(const Params& P) {
   pdl_wait();
   if (tid == 256) fi0 = atomicAdd(P.ctr + PAR_WORD + 32, 1);
   int par_r = 0;
-  if (tid == 0) par_r = __ldcg(P.ctr + PAR_WORD);
+  if (tid == 0) {
+    par_r = __ldcg(P.ctr + PAR_WORD);
+    if (blockIdx.x == 0) atomicAdd(P.ctr + PAR_WORD + 48, 1);
+  }
   int* CB = P.ctr;
-  int4 hv0 = {}, hv1 = {};
-  if (warp * 32 + lane < M) LD_IDS(P.ids, warp * 32 + lane, hv0, hv1)
+  const int topk = P.topk;
+  Id8 hv0 = {{-1, -1, -1, -1, -1, -1, -1, -1}};
+  if (warp * 32 + lane < M) hv0 = ld_ids_k(P.ids, warp * 32 + lane, topk);
   constexpr int NIT = BMT ? (MW * 32 + 383) / 384 : 1;
-  int4 hvx[NIT][2];
+  Id8 hvx[NIT];
   if constexpr (BMT) {
     for (int k = 1; k < NIT; ++k) {
       const int t = warp * 32 + k * 384 + lane;
-      hvx[k][0] = hvx[k][1] = {};
-      if (t < M) LD_IDS(P.ids, t, hvx[k][0], hvx[k][1])
+      hvx[k] = {{-1, -1, -1, -1, -1, -1, -1, -1}};
+      if (t < M) hvx[k] = ld_ids_k(P.ids, t, topk);
     }
   }
-  // per-expert global scales (gate, down); scaled at use
-  const float hgs = tid < 64 ? (tid < 32 ? (tid < nexp ? P.gs13[tid] : 0.f)
-                                         : (tid - 32 < nexp ? P.gs2[tid - 32] : 0.f))
-                             : 0.f;
-  for (int i = tid; i < 32 * MW; i += blockDim.x) bm[i] = 0u;
+  for (int i = tid; i < kMaxLocalExperts * MW; i += blockDim.x) bm[i] = 0u;
   if (tid == 352) {
     for (int s = 0; s < NS; ++s) mbar_init(smem_u32(&bars[s]), 1);
     for (int s = 0; s < NSIG; ++s) {
@@ -642,22 +735,20 @@ DEVI void moe_body(const Params& P) {
     const int t0 = warp * 32 + k * 384;
     if (t0 >= MW * 32) break;
     const int t = t0 + lane;
-    u32 em = 0;
+    u32 em[kExpGroups];
+#pragma unroll
+    for (int g = 0; g < kExpGroups; ++g) em[g] = 0u;
     if (t < M) {
-      const int4 v0 = k == 0 ? hv0 : hvx[k][0], v1 = k == 0 ? hv1 : hvx[k][1];
-      const int ev[8] = EV8(v0, v1);
+      const Id8 idv = k == 0 ? hv0 : hvx[k];
       for (int j = 0; j < 8; ++j) {
-        const int e = ev[j];
+        const int e = idv.v[j];
         const bool loc = (unsigned)e < (unsigned)nexp;
-        lid[t * 8 + j] = loc ? (signed char)e : (signed char)-1;
-        em |= loc ? 1u << e : 0u;
+        lid[t * 8 + j] = loc ? (u8)e : kSkipExpert;
+        if (loc) em[e >> 5] |= 1u << (e & 31);
       }
     }
-    bm[BMI(lane, t0 >> 5)] = tr32(em);
-  }
-  if (tid < 64) {
-    float g = hgs * (FT_GSDV ? 1.f : 256.f);
-    gsm[tid] = FT_GSDV ? g * 256.f : g;
+#pragma unroll
+    for (int g = 0; g < kExpGroups; ++g) bm[BMI(g * 32 + lane, t0 >> 5)] = tr32(em[g]);
   }
   if (tid == 0) scal[14] = par_r;
   __syncthreads();
@@ -684,41 +775,73 @@ DEVI void moe_body(const Params& P) {
   }
   // Warp 0: per-expert route counts -> tile table (expert, first route, rows, gather unit).
   if (warp == 0) {
-    int c = 0;
-    u32 bw[MW];
-    for (int w = 0; w < MW; ++w) bw[w] = bm[BMI(lane, w)];
-    for (int w = 0; w < MW; ++w) {
-      wpre[BMI(lane, w)] = c;
-      c += __popc(bw[w]);
-    }
-    const int nt = (c + T - 1) / T;
-    int rank = key_rank(c, 10);
-    if constexpr (NT >= 8 && MW <= 8) rank = mix_rank(rank, c);
-    const int nu = GNEW && c > 0 ? (nt - 1) * GUPT + (c - (nt - 1) * T + GHC - 1) / GHC : 0;
-    int4* rk = AS(int4, tiles);
-    rk[rank] = make_int4(c, nt, nu, 0);
-    __syncwarp();
-    const int4 mine = rk[lane];
-    int sc = mine.x, st = mine.y, su = mine.z;
-    for (int d = 1; d < 32; d <<= 1) {
-      const int a = shfl_up(sc, d), b = shfl_up(st, d), u = GNEW ? shfl_up(su, d) : 0;
-      if (lane >= d) {
-        sc += a;
-        st += b;
-        su += u;
+    int c_arr[kExpGroups], nt_arr[kExpGroups], nu_arr[kExpGroups], rank[kExpGroups];
+    int nz = 0;
+#pragma unroll
+    for (int g = 0; g < kExpGroups; ++g) {
+      const int e = g * 32 + lane;
+      int c = 0;
+      for (int w = 0; w < MW; ++w) {
+        wpre[BMI(e, w)] = (u16)c;
+        c += __popc(bm[BMI(e, w)]);
       }
+      c_arr[g] = c;
+      const int nt = (c + T - 1) / T;
+      nt_arr[g] = nt;
+      nu_arr[g] = GNEW && c > 0 ? (nt - 1) * GUPT + (c - (nt - 1) * T + GHC - 1) / GHC : 0;
+      nz += __popc(ballot(c > 0));
     }
-    const int tu = shfl(su, 31), tot_t = shfl(st, 31), tot_p = shfl(sc, 31);
+    // Reuse tiles[MAXT] (>= 1280 B) as temporary scratch for ballots (220 B) then rank prefix sum.
+    key_rank_groups(c_arr, 10, lane, AS(u32, tiles), rank);
+    if constexpr (NT >= 8 && MW <= 8) {
+#pragma unroll
+      for (int g = 0; g < kExpGroups; ++g) rank[g] = mix_rank_nz(rank[g], nz);
+    }
+    ushort4* rk = tiles;
+#pragma unroll
+    for (int g = 0; g < kExpGroups; ++g)
+      rk[rank[g]] = make_ushort4((u16)c_arr[g], (u16)nt_arr[g], (u16)nu_arr[g], (u16)0);
     __syncwarp();
-    rk[lane] = make_int4(sc - mine.x, st - mine.y, su - mine.z, 0);
+    int base_c = 0, base_t = 0, base_u = 0;
+#pragma unroll
+    for (int g = 0; g < kExpGroups; ++g) {
+      const ushort4 mine = rk[g * 32 + lane];
+      int sc = mine.x, st = mine.y, su = mine.z;
+      for (int d = 1; d < 32; d <<= 1) {
+        const int a = shfl_up(sc, d), b = shfl_up(st, d), u = GNEW ? shfl_up(su, d) : 0;
+        if (lane >= d) {
+          sc += a;
+          st += b;
+          su += u;
+        }
+      }
+      rk[g * 32 + lane] = make_ushort4((u16)(base_c + sc - mine.x), (u16)(base_t + st - mine.y),
+                                       (u16)(base_u + su - mine.z), (u16)0);
+      base_c += shfl(sc, 31);
+      base_t += shfl(st, 31);
+      base_u += shfl(su, 31);
+    }
+    const int tot_p = base_c, tot_t = base_t, tu = base_u;
     __syncwarp();
-    const int4 ex = rk[rank];
-    const int o = ex.x, to = ex.y, uo = ex.z;
+    int o_arr[kExpGroups], to_arr[kExpGroups], uo_arr[kExpGroups];
+#pragma unroll
+    for (int g = 0; g < kExpGroups; ++g) {
+      const ushort4 ex = rk[rank[g]];
+      o_arr[g] = ex.x;
+      to_arr[g] = ex.y;
+      uo_arr[g] = ex.z;
+    }
     __syncwarp();
-    ftile[lane] = to;
-    off[lane] = o;
-    for (int k = 0; k < nt; ++k)
-      tiles[to + k] = make_int4(lane, o + k * T, min(T, c - k * T), GNEW ? uo + k * GUPT : 0);
+#pragma unroll
+    for (int g = 0; g < kExpGroups; ++g) {
+      const int e = g * 32 + lane;
+      const int o = o_arr[g], to = to_arr[g], uo = uo_arr[g], nt = nt_arr[g], c = c_arr[g];
+      ftile[e] = (u16)to;
+      off[e] = (u16)o;
+      for (int k = 0; k < nt; ++k)
+        tiles[to + k] = make_ushort4((u16)e, (u16)(o + k * T), (u16)min(T, c - k * T),
+                                     (u16)(GNEW ? uo + k * GUPT : 0));
+    }
     if (GNEW && lane == 0) scal[6] = tu;
     __syncwarp();
     if (lane == 0) {
@@ -734,7 +857,7 @@ DEVI void moe_body(const Params& P) {
       scal[2] = NRB1 * tot_t + NRB2 * tsplit + NRB2 * KSX * nspl;
       scal[3] = tot_p;
       scal[4] = tsplit;
-      scal[5] = nspl > 0 ? tiles[tsplit].y : tot_p;
+      scal[5] = nspl > 0 ? (int)tiles[tsplit].y : tot_p;
     }
   }
   if constexpr (MOE_FSTV) {
@@ -749,13 +872,17 @@ DEVI void moe_body(const Params& P) {
 #pragma unroll 1
     for (int i0 = tid; PAIRS && i0 < M * 8; i0 += 1024) {
       int ev[4], pv[4];
-      for (int u = 0; u < 4; ++u) ev[u] = i0 + 256 * u < M * 8 ? lid[i0 + 256 * u] : -1;
+      for (int u = 0; u < 4; ++u) {
+        const u8 le = i0 + 256 * u < M * 8 ? lid[i0 + 256 * u] : kSkipExpert;
+        ev[u] = le != kSkipExpert ? (int)le : -1;
+      }
       for (int u = 0; u < 4; ++u) {
         const int t = (i0 + 256 * u) >> 3;
         pv[u] = 0;
         if (ev[u] >= 0) {
           const u32 word = bm[ev[u] * MW + (t >> 5)];
-          pv[u] = off[ev[u]] + wpre[ev[u] * MW + (t >> 5)] + __popc(word & ((1u << (t & 31)) - 1u));
+          pv[u] = (int)off[ev[u]] + (int)wpre[ev[u] * MW + (t >> 5)] +
+                  __popc(word & ((1u << (t & 31)) - 1u));
         }
       }
       for (int u = 0; u < 4; ++u)
@@ -765,7 +892,8 @@ DEVI void moe_body(const Params& P) {
     if (tid == 0) mbar_arrive(plr);
     if constexpr (!HB && !GNEW) {
       constexpr int kGH = (kHidden / 8 + 255) / 256;  // 16-byte chunks per thread and row
-      const int np_all = scal[3], gch = (np_all + (int)gridDim.x - 1) / (int)gridDim.x;
+      const int np_all = scal[3];
+      const int gch = (np_all + (int)gridDim.x - 1) / (int)gridDim.x;
       const int gnc = gch > 0 ? (np_all + gch - 1) / gch : 0;
       int tile = 0;
       if (tid == 0) scal[9] = gc0;
@@ -858,16 +986,16 @@ DEVI void moe_body(const Params& P) {
           if (gt == 0) nxt = atomicAdd(CB + 7, 1);
           while (gtl + 1 < ntl && tiles[gtl + 1].w <= u) ++gtl;
           const int tile = gtl;
-          const int4 tv = tiles[tile];
-          const int r0 = (u - tv.w) * GHC, nr = min(GHC, tv.z - r0);
+          const ushort4 tv = tiles[tile];
+          const int r0 = (u - (int)tv.w) * GHC, nr = min(GHC, (int)tv.z - r0);
           int tok = 0;
           if (lane < nr) {
-            const int e = tv.x, pr = tv.y - off[e] + r0 + lane;
+            const int e = tv.x, pr = (int)tv.y - (int)off[e] + r0 + lane;
             int w0 = 0;
             for (int s = MW / 2; s > 0; s >>= 1)
-              if (wpre[BMI(e, w0 + s)] <= pr) w0 += s;
+              if ((int)wpre[BMI(e, w0 + s)] <= pr) w0 += s;
             u32 word = bm[BMI(e, w0)];
-            int nb = pr - wpre[BMI(e, w0)], pos = 0;
+            int nb = pr - (int)wpre[BMI(e, w0)], pos = 0;
             for (int s = 16; s > 0; s >>= 1) {
               const int cl = __popc(word & ((1u << s) - 1u));
               if (nb >= cl) {
@@ -943,7 +1071,7 @@ DEVI void moe_body(const Params& P) {
           // phase 1: SwiGLU of the gate / up accumulators -> BF16 intermediate tile
           auto wpa_g1 = [&](const StageInfo& f, const float* src, int tlo, int thi) {
             const int nn = f.n, ntl = (nn + 7) >> 3;
-            const float gsc = gsm[f.e] * (IT2K ? 64.f : 1.f);
+            const float gsc = __ldg(P.gs13 + f.e) * (256.f * (IT2K ? 64.f : 1.f));
             const float gsu = __ldg(P.gs13_up + f.e) * (256.f * (IT2K ? 64.f : 1.f));
             const float gke = -1.4426950408889634f * gsc, gs2 = gsc * gsu;
             auto ld2 = [&](int tok, int row) { return swiglu_bf2(src + tok * SP + row, gke, gs2); };
@@ -976,7 +1104,7 @@ DEVI void moe_body(const Params& P) {
           };
           // phase 2: down rows times the down global scale -> BF16 (full K) or FP32 partials
           auto wpa_g2 = [&](const StageInfo& f, const float* src, int tlo, int thi) {
-            const float gsc = gsm[32 + f.e] * (IT2K ? 64.f : 1.f);
+            const float gsc = __ldg(P.gs2 + f.e) * (256.f * (IT2K ? 64.f : 1.f));
             const bool full_k = f.tile < tsplit;
             float* yb =
                 P.ypart + (size_t)f.ks * P.pmax * kHidden + (size_t)f.p0 * kHidden + f.rb * RB;
@@ -1085,8 +1213,10 @@ DEVI void moe_body(const Params& P) {
       int gtile = -1, pq = 0;
       fi0 = shfl(fi0, 0);
       int item = fi0;
-      const int gch8 = (scal[3] + (int)gridDim.x - 1) / (int)gridDim.x;
-      const int gnch = gch8 > 0 ? (scal[3] + gch8 - 1) / gch8 : 0;
+      const int np_g8 = scal[3];
+      const int gch8 = (np_g8 + (int)gridDim.x - 1) / (int)gridDim.x;
+      const int gnch = gch8 > 0 ? (np_g8 + gch8 - 1) / gch8 : 0;
+      bool plr_done = false;
       int nb_le = -1000;
       for (;;) {
         if (item >= total) {
@@ -1127,7 +1257,7 @@ DEVI void moe_body(const Params& P) {
           MOE_L2_CLAIM();
           ccl = 1 << 20;
         }
-        const int4 tl = tiles[tile];
+        const ushort4 tl = tiles[tile];
         const int e = tl.x, p0 = tl.y, n = tl.z;
         const bool wgl = HASWG && (n + 7) / 8 >= WGMIN;
         const bool epi_item = true;
@@ -1148,8 +1278,11 @@ DEVI void moe_body(const Params& P) {
         u32 lrdy = 0;
         const bool xdir = MOE_XDIRV && (HB || item == fi0) && phase == 1 && !wgl;
         if (xdir) {
-          if (lane == 0) mbar_sleep(plr, 0);
-          __syncwarp();
+          if (!plr_done) {
+            if (lane == 0) mbar_sleep(plr, 0);
+            __syncwarp();
+            plr_done = true;
+          }
           if (lane < n) xrow0 = P.x + (size_t)pair_tok[p0 + lane] * kHidden;
         }
         if constexpr (GNEW) {
@@ -1264,11 +1397,14 @@ DEVI void moe_body(const Params& P) {
             }
           }
           if (it >= NS) bar_sync(4 + s, nb_was ? 96 : 288);
+          const int nkw = (kOddK2 && phase == 2 && kc0 + KW > nkc) ? (nkc - kc0) : KW;
+          const u32 wsb =
+              (kOddK2 && phase == 2 && nkw < KW) ? (u32)((WB + SB) / KW * nkw) : (u32)(WB + SB);
           if (lane == 0) {
             if (MOE_RT_WRELV && it == 0) mbar_sleep(eis, 0);
             PUT_INFO(&info[s], make_int4(item, phase, tile, rb),
                      make_int4(ks, st, st == nst - 1, n), make_int4(p0, e, 0, 0))
-            mbar_expect(full, WB + SB +
+            mbar_expect(full, wsb +
                                   (wgl ? 4 * ((n + 7) & ~7) * 128
                                        : (phase == 2 || !xdir ? n * XP : n * KST * 2)));
           }
@@ -1276,20 +1412,23 @@ DEVI void moe_body(const Params& P) {
           if constexpr (WSC) {
             static_assert(WB == 32768 && (SB == 4096 || SB == 3072) && RGS == 16);
             if (lane == 0) bulk_g2s(stage0 + s * STAGE, wblock(kc0), WB + SB, full, pol_w);
-          } else if (lane < KW * 2)
+          } else if (lane < nkw * 2)
             bulk_g2s(stage0 + s * STAGE + cdst, csrc, cbytes, full, pol_w);
           csrc += cstep;
           if (phase == 2) {
             // the intermediate columns of this K chunk are written by phase-1 items
-            u32 need = ((1u << KW) - 1u) << kc0;
+            u32 need = ((1u << nkw) - 1u) << kc0;
             const bool acq = (rmask & need) != need;
             if (acq) {
               rmask = ballot(lane < kNkc2 && ld_acquire(&cnt1[tile * kNkc2 + lane]) >= 512 / RB);
               if constexpr (LEANC) lrdy = rmask;
             }
             if (lane == 0 && (rmask & need) != need)
-              for (int kw = 0; kw < KW; ++kw)
+              for (int kw = 0; kw < nkw; ++kw)
                 while (ld_acquire(&cnt1[tile * kNkc2 + kc0 + kw]) < 512 / RB) {
+#if FI_W4A16_DECODE_FAST
+                  __nanosleep(64);
+#endif
                 }
             __syncwarp();
             // fence.proxy.async only orders the issuing thread's accesses, and several lanes
@@ -1305,6 +1444,9 @@ DEVI void moe_body(const Params& P) {
               if (phase == 1 && gtile != tile) {
                 if (lane == 0)
                   while (ld_acquire(CB + kGtcOff + tile) < (n + GHC - 1) / GHC) {
+#if FI_W4A16_DECODE_FAST
+                    __nanosleep(64);
+#endif
                   }
                 __syncwarp();
                 fence_async_global();
@@ -1314,6 +1456,9 @@ DEVI void moe_body(const Params& P) {
             } else if (phase == 1 && !gathered) {
               if (lane == 0)
                 while (ld_acquire(CB + 3) < gnch) {
+#if FI_W4A16_DECODE_FAST
+                  __nanosleep(64);
+#endif
                 }
               __syncwarp();
               fence_async_global();
@@ -1364,7 +1509,8 @@ DEVI void moe_body(const Params& P) {
 #define MOE_XOFF (WB + SB + g * XP + kw * 512 + tig * 32)
 #define MOE_STG(a, b, c) \
   stg[(kw * T + (b) * 8 + 2 * tig + ((c) & 1)) * SP + 16 * (2 * rw + (a)) + g + 8 * ((c) >> 1)]
-  float acc[2][NT][4], acc2[2][NT][4];
+  constexpr int kAcc2NT = NT;
+  float acc[2][NT][4], acc2[2][kAcc2NT][4];
   ZERO_ACC(0)
   int it = 0;
   [[maybe_unused]] const u32 xlo0 = sw128_desc(smem_u32(stages + WB + SB));
@@ -1378,20 +1524,23 @@ DEVI void moe_body(const Params& P) {
         advance<NS>(s, ph);                                                                        \
         mbar_poll(smem_u32(&bars[s]), ph);                                                         \
       }                                                                                            \
-      const u8* sbase = stages + s * STAGE;                                                        \
-      const u8* wbase = sbase + MOE_WOFF;                                                          \
-      const u8* sclb = sbase + MOE_SOFF;                                                           \
-      if constexpr ((K) >= 100)                                                                    \
-        stage_compute_wg<NT, (K) - 100, (MW >= 16)>(acc, wbase, sclb, xlo0 + s * (STAGE >> 4), T,  \
-                                                    -1);                                           \
-      else if constexpr (MOE_DSKV(K))                                                              \
-        stage_ds<ds_code(RW, (K), MW) == 2, NT, (K)>(acc, acc2, wbase, sclb, sbase + MOE_XOFF, XP, \
-                                                     ds_cr, -1);                                   \
-      else                                                                                         \
-        stage_compute<NT, (K)>(acc, wbase, sclb, sbase + MOE_XOFF, XP);                            \
+      if (!kOddK2 || f.phase == 1 || st * KW + kw < kNkc2) {                                       \
+        const u8* sbase = stages + s * STAGE;                                                      \
+        const u8* wbase = sbase + MOE_WOFF;                                                        \
+        const u8* sclb = sbase + MOE_SOFF;                                                         \
+        if constexpr ((K) >= 100)                                                                  \
+          stage_compute_wg<NT, (K) - 100, (MW >= 16)>(acc, wbase, sclb, xlo0 + s * (STAGE >> 4),   \
+                                                      T, -1);                                      \
+        else if constexpr (MOE_DSKV(K))                                                            \
+          stage_ds<ds_code(RW, (K), MW) == 2, NT, kAcc2NT, (K)>(                                   \
+              acc, acc2, wbase, sclb, sbase + MOE_XOFF, XP, ds_cr, -1);                            \
+        else                                                                                       \
+          stage_compute<NT, (K)>(acc, wbase, sclb, sbase + MOE_XOFF, XP);                          \
+      }                                                                                            \
       __syncwarp();                                                                                \
     }                                                                                              \
-    if constexpr (MOE_DSKV(K)) ds_flush<ds_code(RW, (K), MW), NT, (K)>(acc, acc2, ds_cr);          \
+    if constexpr (MOE_DSKV(K))                                                                     \
+      ds_flush<ds_code(RW, (K), MW), NT, kAcc2NT, (K)>(acc, acc2, ds_cr);                          \
   }
   for (;;) {
     int s, ntl;
@@ -1505,17 +1654,18 @@ DEVI void moe_body(const Params& P) {
   int ci = claim(CB + 4);
   for (int epar = 0; ci < M; epar ^= 1) {
     const int t = ci;
-    const int e = lane < 8 ? lid[t * 8 + lane] : -1;
+    const u8 raw_e = lane < 8 ? lid[t * 8 + lane] : kSkipExpert;
+    const int e = raw_e != kSkipExpert ? (int)raw_e : -1;
     const u32 vm = ballot(e >= 0);
     const int np = __popc(vm);
     int pv = 0, tv = -1;
     float wv = 0.f;
     if (e >= 0) {
       const u32 word = bm[BMI(e, t >> 5)];
-      const int pr = wpre[BMI(e, t >> 5)] + __popc(word & ((1u << (t & 31)) - 1u));
-      pv = off[e] + pr;
-      wv = P.topk_w[t * 8 + lane];
-      tv = ftile[e] + pr / T;
+      const int pr = (int)wpre[BMI(e, t >> 5)] + __popc(word & ((1u << (t & 31)) - 1u));
+      pv = (int)off[e] + pr;
+      wv = P.topk_w[(size_t)t * P.topk + lane];
+      tv = (int)ftile[e] + pr / T;
     }
     int src = lane < np ? (int)__fns(vm, 0, lane + 1) : 0;
     if constexpr (PW) {  // tiles finish about in index order: pair routes by tile
@@ -1537,6 +1687,9 @@ DEVI void moe_body(const Params& P) {
       if (w && warp == 0 && tlq >= 0) {
         const int want = NRB2 * (tlq >= tsplit ? KSX : 1);
         while (ld_relaxed(&cnt2[tlq]) < want) {
+#if FI_W4A16_DECODE_FAST
+          __nanosleep(64);
+#endif
         }
         (void)ld_acquire(&cnt2[tlq]);
       }
@@ -1608,11 +1761,24 @@ DEVI void moe_body(const Params& P) {
           for (int k = 0; k < 4 * KH; ++k) accv[k] += r * v[gq][k];
         }
     }
-    for (int k = 0; k < KH; ++k) {
-      const int n = (tid + 256 * k) * 4;
-      if (kHFull || n < kHidden)
-        *AS(uint2, P.out + (size_t)t * kHidden + n) =
-            make_uint2(bf2(accv[4 * k], accv[4 * k + 1]), bf2(accv[4 * k + 2], accv[4 * k + 3]));
+    if (P.residual != nullptr) {
+      for (int k = 0; k < KH; ++k) {
+        const int n = (tid + 256 * k) * 4;
+        if (kHFull || n < kHidden) {
+          const float4 r4 = ld_bf4(P.residual + (size_t)t * kHidden + n);
+          *AS(uint2, P.out + (size_t)t * kHidden + n) = make_uint2(
+              bf2(accv[4 * k] + r4.x, accv[4 * k + 1] + r4.y),
+              bf2(accv[4 * k + 2] + r4.z, accv[4 * k + 3] + r4.w));
+        }
+      }
+    } else {
+      for (int k = 0; k < KH; ++k) {
+        const int n = (tid + 256 * k) * 4;
+        if (kHFull || n < kHidden)
+          *AS(uint2, P.out + (size_t)t * kHidden + n) =
+              make_uint2(bf2(accv[4 * k], accv[4 * k + 1]),
+                         bf2(accv[4 * k + 2], accv[4 * k + 3]));
+      }
     }
     if (tid == 0) scal[12 + epar] = enxt;
     consumer_sync();
@@ -1636,8 +1802,6 @@ __global__ void __launch_bounds__(384, 1) __cluster_dims__(1, 1, 1) moe_decode_k
 #endif
 }
 
-#undef LD_IDS
-#undef EV8
 #undef M_BF
 #undef FOR_ACC
 #undef ZERO_ACC

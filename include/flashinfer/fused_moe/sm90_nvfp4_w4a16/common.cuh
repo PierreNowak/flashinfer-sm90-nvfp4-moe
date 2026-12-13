@@ -56,8 +56,30 @@ constexpr int kWeightCodeBytes = 32768;
 // Tokens are routed through exactly this many top-k slots; the host pads
 // smaller top-k with id -1 / weight 0.
 constexpr int kTopKSlots = 8;
-// Experts are tracked as one bit per warp lane.
-constexpr int kMaxLocalExperts = 32;
+// Default-on SM90 XDEC optimization flags (passed via JIT -D flags).
+#ifndef FI_W4A16_DECODE_FAST
+#define FI_W4A16_DECODE_FAST 1
+#endif
+#ifndef FI_W4A16_PREFILL_FAST
+#define FI_W4A16_PREFILL_FAST 1
+#endif
+#ifndef FI_W4A16_USE_V2_LAYOUT
+#define FI_W4A16_USE_V2_LAYOUT 1
+#endif
+#ifndef FI_W4A16_PREFILL_TMA_REDUCE
+#define FI_W4A16_PREFILL_TMA_REDUCE 1
+#endif
+#ifndef FI_W4A16_MAX_LOCAL_EXPERTS
+#define FI_W4A16_MAX_LOCAL_EXPERTS 160
+#endif
+
+// Experts are tracked in warp-32 groups (default 5 groups = 160 experts: 128 routed + optional
+// shared; specialized to 4 groups = 128 experts when FI_W4A16_MAX_LOCAL_EXPERTS=128).
+constexpr int kMaxLocalExperts = FI_W4A16_MAX_LOCAL_EXPERTS;
+constexpr int kExpGroups = kMaxLocalExperts / 32;
+constexpr u8 kSkipExpert = 255;
+static_assert(kMaxLocalExperts % 32 == 0 && kMaxLocalExperts <= 255,
+              "kMaxLocalExperts must be a multiple of 32 and <= 255");
 
 FI_W4A16_DEVI const u8* weight_block(const void* w, int e, int nkc, int nrg, int kc, int rg) {
   return FI_W4A16_AS(const u8, w) +
@@ -144,6 +166,14 @@ FI_W4A16_DEVI void stmatrix_t(u32 a, const u32 (&r)[4]) {
 FI_W4A16_DEVI void sts32(u32 a, u32 v) {
   asm volatile("st.shared.u32 [%0], %1;" ::"r"(a), "r"(v) : "memory");
 }
+FI_W4A16_DEVI void sts16(u32 a, u16 v) {
+  asm volatile("st.shared.u16 [%0], %1;" ::"r"(a), "h"(v) : "memory");
+}
+FI_W4A16_DEVI u16 lds16(u32 a) {
+  u16 v;
+  asm volatile("ld.shared.u16 %0, [%1];" : "=h"(v) : "r"(a));
+  return v;
+}
 FI_W4A16_DEVI uint4 lds128(u32 a) {
   uint4 v;
   asm volatile("ld.shared.v4.u32 {%0, %1, %2, %3}, [%4];"
@@ -171,6 +201,19 @@ FI_W4A16_DEVI void bulk_s2g(void* dst, u32 src, u32 bytes) {
   asm volatile("cp.async.bulk.global.shared::cta.bulk_group [%0], [%1], %2;" ::"l"(dst), "r"(src),
                "r"(bytes)
                : "memory");
+}
+// Hopper SM90a TMA hardware BF16 atomic vector reduction (requires 16B alignment on dst, src, bytes).
+FI_W4A16_DEVI void bulk_reduce_add_bf16(void* dst, u32 src, u32 bytes) {
+  asm volatile(
+      "cp.reduce.async.bulk.global.shared::cta.bulk_group.add.noftz.bf16 [%0], [%1], %2;" ::"l"(
+          dst),
+      "r"(src), "r"(bytes)
+      : "memory");
+}
+FI_W4A16_DEVI float2 ldcg_f2(const float* p) {
+  float2 v;
+  asm volatile("ld.global.cg.v2.f32 {%0, %1}, [%2];" : "=f"(v.x), "=f"(v.y) : "l"(p));
+  return v;
 }
 FI_W4A16_DEVI void prefetch_l2(const void* p, u32 bytes) {
   asm volatile("cp.async.bulk.prefetch.L2.global [%0], %1;" ::"l"(p), "r"(bytes) : "memory");
